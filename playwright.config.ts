@@ -26,6 +26,10 @@ export default defineConfig({
     baseURL: process.env.BASE_URL ?? 'http://localhost:4173',
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
+    // The browser's zone syncs to the server, and the e2e date helpers assume
+    // Pacific, so a UTC CI runner must not leak its own zone into the tests.
+    // Projects merge over this, and the device presets set no timezoneId.
+    timezoneId: 'America/Los_Angeles',
   },
   projects: [
     {

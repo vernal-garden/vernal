@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 
 import type { Planting, StartMethod } from '../../hooks/usePlantings';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { apiErrorMessage } from '../../lib/api';
-import { todayPacific } from '../../lib/guideDates';
+import { today } from '../../lib/guideDates';
 import { groupPlannedByPlant, planMarkSave, saveButtonState } from '../../lib/markStarted';
 import { METHODS_KEPT, PLANTING_DATE_LABEL, SHEET_TITLE } from '../../lib/planningStrings';
 import BottomSheet from '../shell/BottomSheet';
@@ -38,7 +38,7 @@ export default function MarkStartedSheet({ plantings, onSave, onClose }: Props) 
   const [unchecked, setUnchecked] = useState<Set<string>>(() => new Set());
   // The user's method choice; null means "use the shared planned method".
   const [override, setOverride] = useState<StartMethod | null>(null);
-  const [date, setDate] = useState(() => todayPacific());
+  const [date, setDate] = useState(() => today());
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

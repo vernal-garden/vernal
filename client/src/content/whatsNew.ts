@@ -20,6 +20,17 @@ export const WHATS_NEW: WhatsNewEntry[] = [
     announce: false,
   },
   {
+    id: '2026-11-27-time-zones',
+    date: '2026-11-27',
+    title: 'Dates in your time zone',
+    items: [
+      '"Today" and your growing season now follow your own time zone, so your dates match the clock where you garden.',
+      'You can change it any time in Account settings.',
+    ],
+    announce: false,
+    link: { label: 'Account settings', to: '/account' },
+  },
+  {
     id: '2026-11-23-next-season-planning',
     date: '2026-11-23',
     title: 'Plan next season',

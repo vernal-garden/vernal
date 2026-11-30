@@ -3,7 +3,8 @@ import { useParams, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { get, post, patch, del, ApiError } from '../lib/api';
 import { track } from '../lib/track';
-import { addDays, todayPacific } from '../lib/guideDates';
+import { addDays, today as getToday } from '../lib/guideDates';
+import { useTimeZone } from '../lib/timeZone';
 import UpgradePrompt from '../components/UpgradePrompt';
 import UpgradeBanner from '../components/UpgradeBanner';
 import ConfirmDeleteDialog from '../components/ConfirmDeleteDialog';
@@ -80,7 +81,7 @@ function daysBetween(from: string, to: string): number {
 
 function filterByDateRange(amendments: AmendmentLog[], range: string): AmendmentLog[] {
   if (range === 'all') return amendments;
-  const today = todayPacific();
+  const today = getToday();
   let cutoffStr = today;
   if (range === '30')     cutoffStr = addDays(today, -30);
   if (range === '90')     cutoffStr = addDays(today, -90);
@@ -343,7 +344,7 @@ function AmendmentForm({ beds, defaultBedIds, gardenId, initial, onSaved, onCanc
   const isEdit = Boolean(initial?.id);
   const [form, setForm] = useState<FormValues>({
     bedIds:            initial?.bedIds            ?? defaultBedIds,
-    applicationDate:   initial?.applicationDate   ?? todayPacific(),
+    applicationDate:   initial?.applicationDate   ?? getToday(),
     productName:       initial?.productName       ?? '',
     amendmentType:     initial?.amendmentType     ?? '',
     amount:            initial?.amount            ?? '',
@@ -559,6 +560,7 @@ type ConfirmState =
 // ── AmendmentPage ─────────────────────────────────────────────────────────────
 
 export default function AmendmentPage() {
+  useTimeZone();
   const { gardenId } = useParams<{ gardenId: string }>();
   const { account, isAccount } = useAuth();
   const [searchParams] = useSearchParams();

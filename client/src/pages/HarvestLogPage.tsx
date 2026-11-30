@@ -6,7 +6,8 @@ import { useGardenList } from '../hooks/useGardenList';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { useComparablePlants } from '../hooks/useMetrics';
 import { parseSeedParam, useHarvests } from '../hooks/useHarvests';
-import { parseDay, todayPacific } from '../lib/guideDates';
+import { parseDay, today as getToday } from '../lib/guideDates';
+import { useTimeZone } from '../lib/timeZone';
 import {
   defaultFilters,
   exportRange,
@@ -49,7 +50,8 @@ export default function HarvestLogPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { gardens } = useGardenList();
 
-  const today = todayPacific();
+  useTimeZone();
+  const today = getToday();
   const currentYear = parseDay(today).y;
 
   // ── Form state from the URL ─────────────────────────────────────────────────

@@ -7,6 +7,7 @@ export interface AccountData {
   emailVerified: boolean;
   zone: string;
   zoneLocationLabel: string;
+  timeZone: string;
   lastSpringFrostDate: string | null;
   firstFallFrostDate: string | null;
   role: 'user' | 'admin';

@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
+import { resetTimeZoneSync, setTimeZone, syncBrowserTimeZone, useTimeZone } from '../lib/timeZone';
 
 // ── Public types ─────────────────────────────────────────────────────────────
 
@@ -83,6 +84,8 @@ function failureState(err: unknown): SessionState {
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<SessionState>({ kind: 'loading' });
+  // Re-render this provider, and so its useAuth() consumers, when the zone changes.
+  useTimeZone();
 
   // allowBootstrap is per-call (not a once-per-page-load ref) so that refetch()
   // after sign-out can mint a fresh guest session; the recursive call passes
@@ -90,6 +93,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const resolveSession = useCallback(async (allowBootstrap = true): Promise<void> => {
     const body = await api.get<{ data: Record<string, unknown> }>('/api/auth/session');
     const data = body!.data;
+    setTimeZone(data['timeZone'] as string | undefined);
 
     // Guest ─ fetch gardens for requireOnboarding guard
     if (data['isGuest'] === true) {
@@ -100,6 +104,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         daysRemaining: data['daysRemaining'] as number,
         gardenCount: gardens?.data.length ?? 0,
       });
+      void syncBrowserTimeZone('guest');
       return;
     }
 
@@ -121,7 +126,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       const [gardens, me] = await Promise.all([
         api.get<{ data: unknown[] }>('/api/gardens'),
-        api.get<{ data: { supporterPromptShown: boolean; residenceState: string | null; lifetimeStateAsk: boolean } }>('/api/me'),
+        api.get<{ data: { supporterPromptShown: boolean; residenceState: string | null; lifetimeStateAsk: boolean; timeZone?: string } }>('/api/me'),
       ]);
       setState({
         kind: 'account',
@@ -135,6 +140,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         pendingGuestData: (data['pendingGuestData'] as PendingGuestData | null) ?? null,
         gardenCount: gardens?.data.length ?? 0,
       });
+      setTimeZone(me?.data.timeZone);
+      // Keyed on the account, so signing in from a guest tab sends the zone again.
+      void syncBrowserTimeZone('account:' + String(sessionAccount.id));
       return;
     }
 
@@ -148,6 +156,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // recover) — bootstrap a fresh guest session, then re-resolve
     if (allowBootstrap) {
       try {
+        // A new guest session starts at the server default; it needs the device zone again.
+        resetTimeZoneSync();
         await api.post('/api/auth/guest');
       } catch (err) {
         // Not a failure: this visitor gets the private-beta screen.

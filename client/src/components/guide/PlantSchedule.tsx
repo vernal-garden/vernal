@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import type { GuideGarden, GuideOverrides, GuideRow, GuideWindow, OverrideField } from '../../types/plantingGuide';
-import { formatRange, todayPacific } from '../../lib/guideDates';
+import { formatRange, today as getToday } from '../../lib/guideDates';
+import { useTimeZone } from '../../lib/timeZone';
 import { canLogHarvest, isDone, rowName, seedParam, sourceLabel } from '../../lib/guideModel';
 import BottomSheet from '../shell/BottomSheet';
 import { CloseIcon } from '../shell/icons';
@@ -128,6 +129,7 @@ function DesktopModal(props: Props) {
 function ScheduleBody({
   row, garden, readOnly, plantings, season, today, isAccount, setOverrides, onFrostSaved, showTitle,
 }: Props & { showTitle?: boolean }) {
+  useTimeZone();
   const transplants = row.weeksToTransplant != null;
   const { indoorStart, transplant, directSow, harvest } = row.windows;
   const noSowingWindows = !indoorStart && !transplant && !directSow;
@@ -192,7 +194,7 @@ function ScheduleBody({
         <p style={{ margin: 0, fontSize: 15, fontWeight: 600, color: 'var(--c-text)' }}>
           {harvest ? formatRange(harvest.start, harvest.end) : 'No dates yet'}
         </p>
-        {canLogHarvest(row, todayPacific(), readOnly) && (
+        {canLogHarvest(row, getToday(), readOnly) && (
           <Link to={`/harvest?log=new&gardenId=${row.gardenId}&seed=${seedParam(row)}`} style={linkStyle}>
             Log harvest
           </Link>

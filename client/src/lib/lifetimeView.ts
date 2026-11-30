@@ -59,6 +59,7 @@ export function feedbackSplit(f: { notes: number; quickAnswers: number; surveys:
 export function windowEndDay(endsAt: string): string {
   const last = new Date(new Date(endsAt).getTime() - 1);
   return new Intl.DateTimeFormat('en-US', {
+    // Owner-facing / program rule: stays Pacific (Phase 79).
     timeZone: 'America/Los_Angeles',
     month: 'long',
     day: 'numeric',

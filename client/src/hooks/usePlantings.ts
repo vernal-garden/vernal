@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
-import { currentSeasonPacific } from '../lib/guideDates';
+import { currentSeason } from '../lib/guideDates';
+import { useTimeZone } from '../lib/timeZone';
 import type { GrowthStage } from '../lib/growthStages';
 
 // How a planting went into its bed: sown from seed, or transplanted as a start.
@@ -78,9 +79,10 @@ const EMPTY_GROWTH: PlantingGrowth = {
   anchored: false,
 };
 
-// season defaults to the current Pacific-year season; pass a past season to
+// season defaults to the current season in the user's time zone; pass a past season to
 // load that season's plantings with the same code.
-export function usePlantings(gardenId: string | null, season: number = currentSeasonPacific()) {
+export function usePlantings(gardenId: string | null, season: number = currentSeason()) {
+  useTimeZone(); // re-render, and re-read the default season, when the zone changes
   const [plantingsByBedId, setPlantingsByBedId] = useState<PlantingsByBedId>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);

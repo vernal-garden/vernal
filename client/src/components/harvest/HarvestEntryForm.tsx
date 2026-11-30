@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { ApiError, get } from '../../lib/api';
 import { compressImage } from '../../lib/imageCompress';
-import { parseDay, todayPacific } from '../../lib/guideDates';
+import { parseDay, today as getToday } from '../../lib/guideDates';
+import { useTimeZone } from '../../lib/timeZone';
 import { track } from '../../lib/track';
 import { useMicroFeedback } from '../../lib/microFeedback';
 import { useAuth } from '../../context/AuthContext';
@@ -127,7 +128,8 @@ export default function HarvestEntryForm({ mode, isMobile, defaultGardenId, onCl
   const requestFeedback = useMicroFeedback();
   const { gardens, loading: gardensLoading } = useGardenList();
   const uid = useId();
-  const today = todayPacific();
+  useTimeZone();
+  const today = getToday();
   const isEdit = mode.kind === 'edit';
   const title = isEdit ? 'Edit harvest' : 'Log harvest';
 

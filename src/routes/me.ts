@@ -14,6 +14,7 @@ import { sendVerificationEmail } from '../lib/emailVerification';
 import { sendEmailChangedNotice, sendPasswordChangedNotice } from '../lib/accountSecurity';
 import { verificationResendLimiter, emailChangeLimiter, passwordChangeLimiter, writeLimiter, locationChangeLimiter } from '../middleware/rateLimiters';
 import { logger } from '../lib/logger';
+import { canonicalTimeZone, todayIn } from '../lib/season';
 import { isValidEmail, textField } from '../lib/validation';
 import { stopRenewal, resumeRenewal } from '../lib/billing';
 import { processExportJob, exportKey } from '../lib/exportWorker';
@@ -47,6 +48,7 @@ interface AccountRow {
   residence_state: string | null;
   residence_state_confirmed_at: Date | null;
   preferences: Record<string, unknown>;
+  time_zone: string;
   deletion_scheduled_at: string | null;
   supporter_prompt_shown: boolean;
   is_password_account: boolean;
@@ -57,7 +59,7 @@ interface AccountRow {
 const ACCOUNT_SELECT = `
   id::text, email, pending_email, display_name, avatar_url, email_verified, zone,
   zone_location_label, last_spring_frost_date::text, first_fall_frost_date::text,
-  role, subscription_tier, beta_participant_at, residence_state, residence_state_confirmed_at, preferences, deletion_scheduled_at, supporter_prompt_shown,
+  role, subscription_tier, beta_participant_at, residence_state, residence_state_confirmed_at, preferences, time_zone, deletion_scheduled_at, supporter_prompt_shown,
   (password_hash IS NOT NULL) AS is_password_account, created_at, updated_at
 `;
 
@@ -83,6 +85,7 @@ function formatAccount(row: AccountRow, beta: BetaSettings) {
     residenceState: participant ? row.residence_state : null,
     residenceStateConfirmedAt: participant ? row.residence_state_confirmed_at : null,
     preferences: row.preferences ?? {},
+    timeZone: row.time_zone,
     deletionScheduledAt: row.deletion_scheduled_at,
     supporterPromptShown: row.supporter_prompt_shown,
     isPasswordAccount: row.is_password_account,
@@ -126,7 +129,7 @@ router.get('/', async (req, res) => {
 });
 
 // PATCH /api/me
-// Updatable: displayName, zone, zoneLocationLabel, lastSpringFrostDate, firstFallFrostDate.
+// Updatable: displayName, zone, zoneLocationLabel, lastSpringFrostDate, firstFallFrostDate, timeZone.
 // Sending onboardingCompletedAt, email, role, or subscriptionTier yields 400.
 // zone and zoneLocationLabel are NOT NULL — blank/empty values are rejected.
 router.patch('/', writeLimiter, locationChangeLimiter, async (req, res) => {
@@ -138,7 +141,7 @@ router.patch('/', writeLimiter, locationChangeLimiter, async (req, res) => {
     }
   }
 
-  const { displayName, zone, zoneLocationLabel, lastSpringFrostDate, firstFallFrostDate } = body;
+  const { displayName, zone, zoneLocationLabel, lastSpringFrostDate, firstFallFrostDate, timeZone } = body;
 
   const updates: string[] = [];
   const values: unknown[] = [];
@@ -206,6 +209,17 @@ router.patch('/', writeLimiter, locationChangeLimiter, async (req, res) => {
     }
     updates.push(`first_fall_frost_date = $${idx++}`);
     values.push(firstFallFrostDate);
+  }
+
+  if (timeZone !== undefined) {
+    // Stored in its current IANA form: Postgres may not know a legacy name.
+    const canonical = canonicalTimeZone(timeZone);
+    if (canonical === null) {
+      return res.status(400).json({ error: 'timeZone must be a valid IANA time zone' });
+    }
+    // A zone the user picked is never overwritten by the browser's automatic one.
+    updates.push(`time_zone = $${idx++}`, `time_zone_set_by_user = true`);
+    values.push(canonical);
   }
 
   if (updates.length === 0) {
@@ -855,18 +869,6 @@ const EXPORT_STALE_MINUTES = 15;
 const EXPORT_DOWNLOAD_PATH = '/api/me/export/download';
 const EXPORT_LINK_TTL_SECONDS = 300;
 
-// 'YYYY-MM-DD' in Pacific time, for the download's file name.
-function pacificDate(date: Date): string {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Los_Angeles',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(date);
-  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
-  return `${part('year')}-${part('month')}-${part('day')}`;
-}
-
 async function failStaleExportJobs(
   q: { query: typeof db.query },
   accountId: number,
@@ -1015,7 +1017,7 @@ router.get('/export/download', async (req, res) => {
       return res.status(404).json({ error: 'No export available.' });
     }
 
-    const filename = `vernal-export-${pacificDate(rows[0].completed_at ?? new Date())}.zip`;
+    const filename = `vernal-export-${todayIn(req.timeZone, rows[0].completed_at ?? new Date())}.zip`;
     try {
       await storage().sendDownload(
         res,

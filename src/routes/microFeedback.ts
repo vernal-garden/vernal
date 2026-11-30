@@ -18,6 +18,7 @@ const THUMBS = ['thumbs_up', 'thumbs_down'] as const;
 const TEXT_MAX = 2000;
 
 const PACIFIC_TIME = new Intl.DateTimeFormat('en-US', {
+  // Owner-facing / program rule: stays Pacific (Phase 79).
   timeZone: 'America/Los_Angeles',
   dateStyle: 'medium',
   timeStyle: 'short',

@@ -412,6 +412,56 @@ describe('deriveGrowth', () => {
     expect(row.windowEnd).toBe(await pacificDateKey(-30 + 60 + 14));
   });
 
+  it("derives growth on each owner's calendar date, not Pacific's", async () => {
+    // 05:00Z on 06-15: 01:00 in New York (06-15) but 22:00 in Los Angeles (06-14).
+    const now = new Date('2027-06-15T05:00:00Z');
+    const ownerNy = await createAccount();
+    const ownerLa = await createAccount();
+    await pool.query(`UPDATE accounts SET time_zone = 'America/New_York' WHERE id = $1`, [ownerNy]);
+    const gardenNy = await createGarden(ownerNy);
+    const gardenLa = await createGarden(ownerLa);
+    const seedNy = await createPersonalSeed(ownerNy, 10, 10);
+    const seedLa = await createPersonalSeed(ownerLa, 10, 10);
+    const plantNy = await createPlanting(await createBed(gardenNy), gardenNy, {
+      seedId: seedNy, plantingDate: '2027-06-05', season: 2027,
+    });
+    const plantLa = await createPlanting(await createBed(gardenLa), gardenLa, {
+      seedId: seedLa, plantingDate: '2027-06-05', season: 2027,
+    });
+
+    await deriveGrowth({ now });
+
+    // New York: 10 days in, stage 5 and harvest-ready. Pacific: still on day 9.
+    expect(await readGrowth(plantNy)).toMatchObject({ pct: 100, stage: 5, harvestReady: true });
+    expect(await readGrowth(plantLa)).toMatchObject({ pct: 90, stage: 4, harvestReady: false });
+  });
+
+  it('reads a stored zone Postgres does not know as Pacific instead of failing the run', async () => {
+    // Same instant as above: New York is on 06-15, Pacific still on 06-14.
+    const now = new Date('2027-06-15T05:00:00Z');
+    const ownerBad = await createAccount();
+    const ownerNy = await createAccount();
+    await pool.query(`UPDATE accounts SET time_zone = 'Mars/Base' WHERE id = $1`, [ownerBad]);
+    await pool.query(`UPDATE accounts SET time_zone = 'America/New_York' WHERE id = $1`, [ownerNy]);
+    const gardenBad = await createGarden(ownerBad);
+    const gardenNy = await createGarden(ownerNy);
+    const seedBad = await createPersonalSeed(ownerBad, 10, 10);
+    const seedNy = await createPersonalSeed(ownerNy, 10, 10);
+    const plantBad = await createPlanting(await createBed(gardenBad), gardenBad, {
+      seedId: seedBad, plantingDate: '2027-06-05', season: 2027,
+    });
+    const plantNy = await createPlanting(await createBed(gardenNy), gardenNy, {
+      seedId: seedNy, plantingDate: '2027-06-05', season: 2027,
+    });
+
+    await deriveGrowth({ now });
+    await refreshGardenBadges({ now });
+    await purgeOldSowingReminders({ now });
+
+    expect(await readGrowth(plantBad)).toMatchObject({ pct: 90, stage: 4, harvestReady: false });
+    expect(await readGrowth(plantNy)).toMatchObject({ pct: 100, stage: 5, harvestReady: true });
+  });
+
   it('uses maturity_days_min for progress and maturity_days_max for the harvest window', async () => {
     const { ownerId, gardenId, bedId } = await setup();
     const seedId = await createPersonalSeed(ownerId, 70, 50);
@@ -1060,6 +1110,28 @@ describe('purgeReadNotifications', () => {
     expect(ids).not.toContain(oldRead);
     expect(ids).toContain(oldUnread);
     expect(ids).toContain(recentRead);
+  });
+});
+
+describe('purgeExpiredGuests — time zone only', () => {
+  beforeEach(async () => {
+    await resetDb();
+    deleteFromR2Mock.mockReset().mockResolvedValue(undefined);
+  });
+
+  it('purges a guest over 2 days old whose only stored value is its time zone', async () => {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO guest_sessions (token_hash, created_at, expires_at, time_zone, time_zone_set_by_user)
+       VALUES ('tz-only-guest', NOW() - INTERVAL '3 days', NOW() + INTERVAL '20 days',
+               'America/New_York', true)
+       RETURNING id`,
+    );
+
+    const { affected } = await purgeExpiredGuests();
+
+    expect(affected).toBe(1);
+    const { rows: left } = await pool.query('SELECT 1 FROM guest_sessions WHERE id = $1', [rows[0].id]);
+    expect(left).toEqual([]);
   });
 });
 

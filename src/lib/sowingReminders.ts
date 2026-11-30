@@ -9,7 +9,7 @@ import { getServerConfig } from './serverConfig';
 import { resolveFrostContext } from './frostDates';
 import { storedFrostStation } from './frostStations';
 import { addDays, computeWindows, type Overrides, type Window } from './plantingSchedule';
-import { currentSeason, nextSeason, todayPacific } from './season';
+import { currentSeason, nextSeason, todayIn } from './season';
 import { seedKeyString, type SeedKey } from './sowingSync';
 
 type WindowKind = 'indoor_start' | 'transplant' | 'direct_sow';
@@ -29,6 +29,7 @@ interface GardenRow {
   id: number;
   name: string;
   owner_id: number;
+  time_zone: string;
   zone: string;
   zone_location_label: string | null;
   frost_station_id: string | null;
@@ -227,12 +228,15 @@ export async function runSowingReminders(
   now: Date = new Date(),
 ): Promise<{ affected: number; failed: number }> {
   if (!getServerConfig().sowingReminders) return { affected: 0, failed: 0 };
-  const seasons = [currentSeason(now), nextSeason(now)];
-  const today = todayPacific(now);
-  const tomorrow = addDays(today, 1);
+  // "Today" and the seasons are per garden, in its owner's zone. This range
+  // covers the seasons of every zone, from UTC-12 to UTC+14, to pick gardens.
+  const anySeasons: number[] = [];
+  for (let s = currentSeason(now, 'Etc/GMT+12'); s <= nextSeason(now, 'Pacific/Kiritimati'); s++) {
+    anySeasons.push(s);
+  }
 
   const { rows: gardens } = await db.query<GardenRow>(
-    `SELECT g.id, g.name, g.owner_id, g.zone, g.zone_location_label,
+    `SELECT g.id, g.name, g.owner_id, a.time_zone, g.zone, g.zone_location_label,
             g.frost_station_id, g.frost_station_label,
             to_char(a.last_spring_frost_date, 'YYYY-MM-DD') AS last,
             to_char(a.first_fall_frost_date,  'YYYY-MM-DD') AS first
@@ -241,7 +245,7 @@ export async function runSowingReminders(
      WHERE a.deletion_scheduled_at IS NULL
        AND EXISTS (SELECT 1 FROM plantings p WHERE p.garden_id = g.id AND p.season = ANY($1::int[]))
      ORDER BY g.id`,
-    [seasons],
+    [anySeasons],
   );
 
   let affected = 0;
@@ -250,7 +254,9 @@ export async function runSowingReminders(
     let client: PoolClient | null = null;
     let releaseErr: Error | undefined;
     try {
-      const candidates = await gardenCandidates(garden, seasons, today, tomorrow);
+      const seasons = [currentSeason(now, garden.time_zone), nextSeason(now, garden.time_zone)];
+      const today = todayIn(garden.time_zone, now);
+      const candidates = await gardenCandidates(garden, seasons, today, addDays(today, 1));
       if (seasons.every((s) => candidates.get(s)!.length === 0)) continue;
       client = await db.connect();
       await client.query('BEGIN');

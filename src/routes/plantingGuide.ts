@@ -188,7 +188,7 @@ async function refreshFrostStation(
 router.get('/', async (req: Request, res: Response) => {
   const session = req.session as SessionData;
   const accountId = session.account?.id ?? null;
-  const nowSeason = currentSeason(new Date());
+  const nowSeason = currentSeason(new Date(), req.timeZone);
 
   let season = nowSeason;
   if (req.query.season !== undefined) {

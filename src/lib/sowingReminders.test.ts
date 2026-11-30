@@ -158,6 +158,24 @@ describe('runSowingReminders', () => {
     expect(rows).toEqual([]);
   });
 
+  it("works from the owner's calendar date, not Pacific's", async () => {
+    // 05:00Z on 02-24 is 00:00 in New York (02-24) but 21:00 on 02-23 in Los Angeles.
+    // The indoor-start window opens 02-25, so only 02-24 or later reminds.
+    const now = new Date('2027-02-24T05:00:00Z');
+    const tomato = await createCambiumSeed('Tomato', 6, 'none');
+    const nyOwner = await createAccount();
+    await pool.query(`UPDATE accounts SET time_zone = 'America/New_York' WHERE id = $1`, [nyOwner]);
+    const nyGarden = await createGarden(nyOwner);
+    await createPlanting(await createBed(nyGarden), nyGarden, { cambiumSeedId: tomato });
+    const laGarden = await createGarden(await createAccount());
+    await createPlanting(await createBed(laGarden), laGarden, { cambiumSeedId: tomato });
+
+    expect(await runSowingReminders(now)).toEqual({ affected: 1, failed: 0 });
+    const sent = await notifications();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].account_id).toBe(nyOwner);
+  });
+
   it('skips an account scheduled for deletion', async () => {
     const { ownerId, gardenId, bedId } = await setup();
     const tomato = await createCambiumSeed('Tomato', 6, 'none');

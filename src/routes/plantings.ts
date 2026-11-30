@@ -6,7 +6,7 @@ import { LIMITS, withinCap } from '../lib/limits';
 import { requireSession } from '../middleware/auth';
 import { writeLimiter } from '../middleware/rateLimiters';
 import { isNumericId, isRealDate } from '../lib/validation';
-import { currentSeason, isWritableSeason, seasonOf, todayPacific } from '../lib/season';
+import { currentSeason, isWritableSeason, seasonOf, todayIn } from '../lib/season';
 import { UI_MAX_QUANTITY } from '../lib/plantingQuantity';
 import { lockSowingKey, seedKeyString, syncSowingEvent, type SeedKey } from '../lib/sowingSync';
 import { deriveGrowth } from '../jobs/nightly';
@@ -84,7 +84,8 @@ interface PatchPlantingRow extends PlantingRow {
 // A planned planting has no date. For a growing one, planting_date is still
 // nullable (a later release adds NOT NULL), and older code may write NULL; such
 // a planting reads as dated the Pacific day it was created, as deriveGrowth and
-// syncSowingEvent treat it.
+// syncSowingEvent treat it. Those rows predate Phase 79 (null planting_date),
+// so they stay Pacific.
 const PLANTING_DATE_SQL =
   `CASE WHEN p.state = 'planned' THEN NULL
    ELSE COALESCE(p.planting_date, (p.created_at AT TIME ZONE 'America/Los_Angeles')::date)::text
@@ -346,7 +347,7 @@ gardenPlantingsRouter.get('/', async (req, res) => {
       if (typeof result === 'string') return res.status(400).json({ error: result });
       season = result;
     } else {
-      season = currentSeason();
+      season = currentSeason(undefined, req.timeZone);
     }
 
     const { rows } = await db.query<PlantingRow>(
@@ -656,14 +657,14 @@ plantingsNestedRouter.post('/', writeLimiter, async (req, res) => {
       }
       state = body.state;
     }
-    if (!isWritableSeason(bed.season)) {
+    if (!isWritableSeason(bed.season, undefined, req.timeZone)) {
       return res.status(400).json({ error: 'That season is too far ahead to plan' });
     }
-    if (bed.season > currentSeason()) state = 'planned';
+    if (bed.season > currentSeason(undefined, req.timeZone)) state = 'planned';
 
     // plantingDate (optional): placing a plant sows it, today unless told
     // otherwise. A planned planting has no date, so any date sent is ignored.
-    let plantingDate: string | null = state === 'planned' ? null : todayPacific();
+    let plantingDate: string | null = state === 'planned' ? null : todayIn(req.timeZone);
     if (state === 'growing' && body.plantingDate !== undefined) {
       const dateErr = plantingDateError(body.plantingDate);
       if (dateErr) return res.status(400).json({ error: dateErr });

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import bcrypt from 'bcrypt';
 import { Pool } from 'pg';
@@ -997,5 +997,39 @@ describe('search bounds', () => {
     expect(opts.status).toBe(400);
     expect(opts.body.error).toBe('q must be 100 characters or fewer');
     expect((await guest.get(`/api/harvests?q=${'a'.repeat(100)}`)).status).toBe(200);
+  });
+});
+
+// ── Time zone ─────────────────────────────────────────────────────────────────
+
+describe('Time zone', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("an account's zone decides today's date and the stored noon", async () => {
+    const accountId = await createUser('harvest-newyork@example.com');
+    await pool.query(`UPDATE accounts SET time_zone = 'America/New_York' WHERE id = $1`, [
+      accountId,
+    ]);
+    const agent = await loginAgent('harvest-newyork@example.com');
+    const gardenId = await createGarden(agent, 'East');
+
+    // 22:00 PDT Jul 14 is already 01:00 EDT Jul 15.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-07-15T05:00:00Z'));
+    const created = await createEntry(agent, { gardenId, cambiumSeedId: peaId });
+    const fetched = await agent.get(`/api/harvests/${created.id}`);
+    vi.useRealTimers();
+
+    expect(created.harvestDate).toBe('2026-07-15');
+    expect(created.season).toBe(2026);
+    expect(fetched.body.harvestDate).toBe('2026-07-15');
+
+    const { rows } = await pool.query<{ harvested_at: Date }>(
+      'SELECT harvested_at FROM harvest_entries WHERE id = $1',
+      [created.id],
+    );
+    expect(rows[0].harvested_at.toISOString()).toBe('2026-07-15T16:00:00.000Z');
   });
 });

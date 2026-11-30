@@ -3,6 +3,8 @@
 // midnight and shift them by the local offset. Arithmetic runs on Date.UTC
 // values so no DST transition can move a day.
 
+import { getTimeZone } from './timeZone';
+
 export interface Day {
   y: number;
   m: number; // 1..12
@@ -36,25 +38,29 @@ function fromUtc(ms: number): string {
   return toKey(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate());
 }
 
-const PACIFIC_FORMAT = new Intl.DateTimeFormat('en-US', {
-  timeZone: 'America/Los_Angeles',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-});
+const dayFormats = new Map<string, Intl.DateTimeFormat>();
 
-// Today's calendar date in America/Los_Angeles, the timezone the server uses
-// for seasons.
-export function todayPacific(now: Date = new Date()): string {
-  const parts = PACIFIC_FORMAT.formatToParts(now);
+function dayFormat(tz: string): Intl.DateTimeFormat {
+  let f = dayFormats.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+    dayFormats.set(tz, f);
+  }
+  return f;
+}
+
+// Today's calendar date in the user's time zone (the account's or guest
+// session's, else the device's), the zone the server uses for seasons.
+export function today(now: Date = new Date()): string {
+  const parts = dayFormat(getTimeZone()).formatToParts(now);
   const get = (type: string) => Number(parts.find((p) => p.type === type)?.value);
   return toKey(get('year'), get('month'), get('day'));
 }
 
-// The current season: the calendar year in America/Los_Angeles, matching the
+// The current season: the calendar year in the user's time zone, matching the
 // server's currentSeason(). Never use new Date().getFullYear() for seasons.
-export function currentSeasonPacific(now: Date = new Date()): number {
-  return parseDay(todayPacific(now)).y;
+export function currentSeason(now: Date = new Date()): number {
+  return parseDay(today(now)).y;
 }
 
 // Whole days from a to b (positive when b is later).

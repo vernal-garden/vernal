@@ -37,10 +37,11 @@ router.use(requireAuth);
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-// Mirrors harvests.ts: harvested_at is noon Pacific on the harvest date.
-const TZ = 'America/Los_Angeles';
-const LOCAL_DATE = `(h.harvested_at AT TIME ZONE '${TZ}')::date`;
-const SEASON_OF_ENTRY = `EXTRACT(YEAR FROM ${LOCAL_DATE})::int`;
+// Mirrors harvests.ts: harvested_at is noon in the account's time zone on the
+// harvest date. `tz` is the placeholder (e.g. '$3') of a bound zone parameter;
+// the zone is never interpolated into SQL.
+const localDate = (tz: string) => `(h.harvested_at AT TIME ZONE ${tz}::text)::date`;
+const seasonOfEntry = (tz: string) => `EXTRACT(YEAR FROM ${localDate(tz)})::int`;
 
 const RECENT_LIMIT = 5;
 const TREND_LIMIT = 3;
@@ -308,15 +309,19 @@ async function loadGardens(accountId: number): Promise<GardenRow[]> {
 }
 
 // Every entry in the account's gardens for one season, oldest first.
-async function loadSeasonEntries(accountId: number, season: number): Promise<EntryRow[]> {
+async function loadSeasonEntries(
+  accountId: number,
+  season: number,
+  timeZone: string,
+): Promise<EntryRow[]> {
   const { rows } = await db.query<EntryRow>(
     `SELECT h.id::text, h.garden_id::text, h.bed_id::text, ${ENTRY_PLANT_COLUMNS},
             h.sowing_event_id::text AS sowing_event_id,
-            to_char(${LOCAL_DATE}, 'YYYY-MM-DD') AS harvest_date,
+            to_char(${localDate('$3')}, 'YYYY-MM-DD') AS harvest_date,
             h.quantity::text, h.unit
-     ${ENTRY_FROM} AND ${SEASON_OF_ENTRY} = $2
+     ${ENTRY_FROM} AND ${seasonOfEntry('$3')} = $2
      ORDER BY h.harvested_at, h.id`,
-    [accountId, season],
+    [accountId, season, timeZone],
   );
   return rows;
 }
@@ -374,13 +379,14 @@ async function loadOverrides(accountId: number, gardenIds: number[]): Promise<Ma
 async function loadSowingCandidates(
   accountId: number,
   season: number,
+  timeZone: string,
   plant: SeedKey | null = null,
 ): Promise<SowingCandidateRow[]> {
-  const params: unknown[] = [accountId, season];
+  const params: unknown[] = [accountId, season, timeZone];
   let plantFilter = '';
   if (plant) {
     params.push(plant.id);
-    plantFilter = ` AND ${seedKeyWhere(plant, '$3', 'se.')}`;
+    plantFilter = ` AND ${seedKeyWhere(plant, '$4', 'se.')}`;
   }
   const plantCols = 'se.seed_id, CASE WHEN se.seed_id IS NULL THEN se.cambium_seed_id END';
   const { rows } = await db.query<SowingCandidateRow>(
@@ -389,7 +395,7 @@ async function loadSowingCandidates(
             CASE WHEN se.seed_id IS NULL THEN se.cambium_seed_id::text END AS cambium_seed_id,
             CASE WHEN se.seed_id IS NOT NULL THEN s.common_name ELSE cs.common_name END AS common_name,
             to_char(p.planting_date, 'YYYY-MM-DD') AS planting_date,
-            to_char((se.marked_done_at AT TIME ZONE '${TZ}')::date, 'YYYY-MM-DD') AS done_date,
+            to_char((se.marked_done_at AT TIME ZONE $3::text)::date, 'YYYY-MM-DD') AS done_date,
             CASE WHEN se.seed_id IS NOT NULL THEN s.weeks_to_transplant ELSE cs.weeks_to_transplant END AS weeks_to_transplant,
             CASE WHEN se.seed_id IS NOT NULL THEN s.frost_tolerance ELSE cs.frost_tolerance END AS frost_tolerance,
             CASE WHEN se.seed_id IS NOT NULL THEN s.maturity_days_min ELSE cs.maturity_days_min END AS maturity_days_min,
@@ -472,8 +478,9 @@ async function buildTiming(
   accountId: number,
   season: number,
   gardens: GardenRow[],
+  timeZone: string,
 ): Promise<TimingRow[]> {
-  const candidates = await loadSowingCandidates(accountId, season);
+  const candidates = await loadSowingCandidates(accountId, season, timeZone);
   if (candidates.length === 0) return [];
 
   const accountFrost = await loadAccountFrost(accountId);
@@ -529,14 +536,19 @@ async function buildTiming(
 
 // ── Trend ─────────────────────────────────────────────────────────────────────
 
-async function buildTrend(accountId: number, season: number, current: PlantTotal[]) {
+async function buildTrend(
+  accountId: number,
+  season: number,
+  current: PlantTotal[],
+  timeZone: string,
+) {
   const { rows } = await db.query<{ previous: number | null; total: number }>(
-    `SELECT MAX(${SEASON_OF_ENTRY}) FILTER (WHERE ${SEASON_OF_ENTRY} < $2) AS previous,
+    `SELECT MAX(${seasonOfEntry('$3')}) FILTER (WHERE ${seasonOfEntry('$3')} < $2) AS previous,
             COUNT(*)::int AS total
      FROM harvest_entries h
      JOIN gardens g ON g.id = h.garden_id
      WHERE g.owner_id = $1`,
-    [accountId, season],
+    [accountId, season, timeZone],
   );
   const { previous, total } = rows[0];
   if (previous === null) {
@@ -544,7 +556,7 @@ async function buildTrend(accountId: number, season: number, current: PlantTotal
   }
 
   const prevByKey = new Map(
-    computeTotals(await loadSeasonEntries(accountId, previous)).map((t) => [t.key, t]),
+    computeTotals(await loadSeasonEntries(accountId, previous, timeZone)).map((t) => [t.key, t]),
   );
 
   const plants = [];
@@ -903,7 +915,7 @@ router.get('/dashboard', async (req: Request, res: Response) => {
   const session = req.session as SessionData;
   const accountId = session.account!.id;
   const isSupporter = session.account!.subscriptionTier === 'supporter';
-  const nowSeason = currentSeason(new Date());
+  const nowSeason = currentSeason(new Date(), req.timeZone);
 
   let season = nowSeason;
   if (req.query.season !== undefined) {
@@ -931,11 +943,11 @@ router.get('/dashboard', async (req: Request, res: Response) => {
 
     // A tier change doesn't invalidate the cache, so a body built for the
     // other tier is treated as a miss and rebuilt.
-    const cacheKey = `${accountId}:${season}:${gardenId ?? 'all'}`;
+    const cacheKey = `${accountId}:${season}:${gardenId ?? 'all'}:${req.timeZone}`;
     const cached = metricsCache.get(cacheKey) as { isSupporter: boolean } | undefined;
     if (cached && cached.isSupporter === isSupporter) return res.json(cached);
 
-    const entries = await loadSeasonEntries(accountId, season);
+    const entries = await loadSeasonEntries(accountId, season, req.timeZone);
 
     const { rows: doneRows } = await db.query<{ any_done: boolean }>(
       `SELECT EXISTS (
@@ -956,12 +968,12 @@ router.get('/dashboard', async (req: Request, res: Response) => {
       bed_label: string | null;
     }>(
       `SELECT h.id::text, ${COMMON_NAME} AS common_name,
-              to_char(${LOCAL_DATE}, 'YYYY-MM-DD') AS harvest_date,
+              to_char(${localDate('$2')}, 'YYYY-MM-DD') AS harvest_date,
               h.quantity::text, h.unit, g.name AS garden_name, b.label AS bed_label
        ${ENTRY_FROM}
        ORDER BY h.harvested_at DESC, h.id DESC
        LIMIT ${RECENT_LIMIT}`,
-      [accountId],
+      [accountId, req.timeZone],
     );
 
     const totalsAll = computeTotals(entries);
@@ -970,8 +982,8 @@ router.get('/dashboard', async (req: Request, res: Response) => {
         ? totalsAll
         : computeTotals(entries.filter((e) => e.garden_id === gardenId));
 
-    const timing = await buildTiming(accountId, season, gardens);
-    const trend = await buildTrend(accountId, season, totalsAll);
+    const timing = await buildTiming(accountId, season, gardens, req.timeZone);
+    const trend = await buildTrend(accountId, season, totalsAll, req.timeZone);
     const paid = isSupporter
       ? await buildPaid(accountId, season, entries, totalsAll, timing, season === nowSeason)
       : null;
@@ -1043,14 +1055,14 @@ router.get('/comparable-plants', async (req: Request, res: Response) => {
        FROM (
          SELECT ${ENTRY_PLANT_COLUMNS},
                 ${SCIENTIFIC_NAME} AS scientific_name,
-                ${SEASON_OF_ENTRY} AS season
+                ${seasonOfEntry('$2')} AS season
          ${ENTRY_FROM}
            AND (h.seed_id IS NOT NULL OR h.cambium_seed_id IS NOT NULL)
        ) e
        GROUP BY seed_id, cambium_seed_id, common_name, scientific_name
        HAVING COUNT(DISTINCT season) >= 2
        ORDER BY common_name, seed_id, cambium_seed_id`,
-      [accountId],
+      [accountId, req.timeZone],
     );
 
     return res.json({
@@ -1146,12 +1158,12 @@ router.get('/cross-season', requireSupporter, async (req: Request, res: Response
     const { rows: all } = await db.query<PlantEntryRow>(
       `SELECT h.id::text, h.garden_id::text, h.bed_id::text, ${ENTRY_PLANT_COLUMNS},
               h.sowing_event_id::text AS sowing_event_id,
-              to_char(${LOCAL_DATE}, 'YYYY-MM-DD') AS harvest_date,
-              ${SEASON_OF_ENTRY} AS season,
+              to_char(${localDate('$3')}, 'YYYY-MM-DD') AS harvest_date,
+              ${seasonOfEntry('$3')} AS season,
               h.quantity::text, h.unit, b.label AS bed_label, h.notes
        ${ENTRY_FROM} AND ${seedKeyWhere(plant, '$2', 'h.')}
        ORDER BY h.harvested_at, h.id`,
-      [accountId, plant.id],
+      [accountId, plant.id, req.timeZone],
     );
 
     const availableSeasons = [...new Set(all.map((e) => e.season))].sort((a, b) => b - a);
@@ -1200,7 +1212,7 @@ router.get('/cross-season', requireSupporter, async (req: Request, res: Response
       // Same candidate rule as the dashboard's timing card. When the plant was
       // sown (and harvested) in more than one garden and no garden is chosen,
       // the earliest sow date stands for the season.
-      const candidates = (await loadSowingCandidates(accountId, season, plant))
+      const candidates = (await loadSowingCandidates(accountId, season, req.timeZone, plant))
         .filter((c) => gardenId === null || c.garden_id === gardenId)
         .map((c) => ({ ...sowDateOf(c), gardenId: c.garden_id, id: c.id }))
         .sort((a, b) => cmp(a.sowDate, b.sowDate) || Number(a.gardenId) - Number(b.gardenId));

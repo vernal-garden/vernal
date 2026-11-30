@@ -20,6 +20,7 @@ const DIGEST_HOUR = readDigestHour();
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const subjectDateFmt = new Intl.DateTimeFormat('en-US', {
+  // Owner-facing / program rule: stays Pacific (Phase 79).
   timeZone: 'America/Los_Angeles',
   weekday: 'long',
   month: 'long',
@@ -172,5 +173,6 @@ export function startOwnerDigestCron(): void {
     runOwnerDigest().catch((err: unknown) => logger.error('[owner-digest] failed', err));
   };
   tick();
+  // Owner-facing / program rule: stays Pacific (Phase 79).
   cron.schedule('5 * * * *', tick, { timezone: 'America/Los_Angeles' });
 }

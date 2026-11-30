@@ -13,6 +13,7 @@ export interface SessionData {
   expiresAt: Date;
   account: SessionAccount | null;
   authenticatedAt: Date | null;  // last sign-in that linked this session to an account (migration 026)
+  timeZone: string;               // IANA zone: the account's, or the guest row's (migration 047)
 }
 
 export interface SessionAccount {
@@ -31,6 +32,7 @@ declare global {
   namespace Express {
     interface Request {
       session: SessionData | null;  // null = no valid session cookie
+      timeZone: string;             // always set by timeZoneMiddleware (Pacific without a session)
     }
   }
 }
