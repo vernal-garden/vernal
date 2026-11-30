@@ -195,6 +195,13 @@ export async function migrateGuestData(
     `UPDATE seeds SET owner_id = $1, guest_session_id = NULL WHERE guest_session_id = $2`,
     [accountId, sessionId],
   );
+  // The guest's browser zone carries over unless the account's owner already chose one.
+  await client.query(
+    `UPDATE accounts a SET time_zone = gs.time_zone
+     FROM guest_sessions gs
+     WHERE gs.id = $2 AND a.id = $1 AND a.time_zone_set_by_user = false`,
+    [accountId, sessionId],
+  );
 }
 
 // Returns pending guest data for the merge-prompt UI. Guests may have at most one garden;
@@ -243,6 +250,7 @@ export async function findSession(signedToken: string): Promise<SessionData | nu
     beta_terms_version: string | null;
     terms_pending: boolean | null;
     authenticated_at: Date | null;
+    time_zone: string;
   }>(
     `SELECT
        gs.id, gs.token_hash AS token, gs.expires_at, gs.account_id,
@@ -250,7 +258,8 @@ export async function findSession(signedToken: string): Promise<SessionData | nu
        a.beta_participant_at, a.beta_terms_version,
        a.claimed_at IS NOT NULL
          AND (a.terms_accepted_at IS NULL OR a.terms_accepted_at < a.claimed_at) AS terms_pending,
-       gs.authenticated_at
+       gs.authenticated_at,
+       COALESCE(a.time_zone, gs.time_zone) AS time_zone
      FROM guest_sessions gs
      LEFT JOIN accounts a ON a.id = gs.account_id
      WHERE gs.token_hash = $1
@@ -289,5 +298,6 @@ export async function findSession(signedToken: string): Promise<SessionData | nu
     expiresAt: row.expires_at,
     account,
     authenticatedAt: row.authenticated_at,
+    timeZone: row.time_zone,
   };
 }

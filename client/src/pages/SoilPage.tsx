@@ -3,7 +3,7 @@ import { useParams, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { get, post, patch, del, ApiError } from '../lib/api';
 import { track } from '../lib/track';
-import { todayPacific } from '../lib/guideDates';
+import { today } from '../lib/guideDates';
 import UpgradePrompt from '../components/UpgradePrompt';
 import UpgradeBanner from '../components/UpgradeBanner';
 import ConfirmDeleteDialog from '../components/ConfirmDeleteDialog';
@@ -385,7 +385,7 @@ function EntryForm({ beds, defaultBedId, gardenId, initial, onSaved, onCancel }:
   const isEdit = Boolean(initial?.id);
   const [form, setForm] = useState<FormValues>({
     bedId:      initial?.bedId      ?? defaultBedId,
-    testDate:   initial?.testDate   ?? todayPacific(),
+    testDate:   initial?.testDate   ?? today(),
     ph:         initial?.ph         ?? '',
     nitrogen:   initial?.nitrogen   ?? '',
     phosphorus: initial?.phosphorus ?? '',

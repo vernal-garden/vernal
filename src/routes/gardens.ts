@@ -196,7 +196,7 @@ router.get('/', async (req, res) => {
   try {
     const accountId = req.session!.account?.id ?? null;
     const sessionId = req.session!.id;
-    const season = currentSeason();
+    const season = currentSeason(undefined, req.timeZone);
     const result = await db.query<GardenListRow>(
       `SELECT ${GARDEN_SELECT},
         (SELECT COALESCE(SUM(p.quantity), 0)::int FROM plantings p
@@ -363,7 +363,7 @@ router.get('/:id', async (req, res) => {
       if ('error' in parsed) return res.status(400).json({ error: parsed.error });
       season = parsed.value;
     } else {
-      season = currentSeason();
+      season = currentSeason(undefined, req.timeZone);
     }
 
     const bedsResult = await db.query<BedRow>(
@@ -543,8 +543,8 @@ router.get('/:id/seasons', async (req, res) => {
       [gardenId],
     );
     res.json({
-      currentSeason: currentSeason(),
-      nextSeason: nextSeason(),
+      currentSeason: currentSeason(undefined, req.timeZone),
+      nextSeason: nextSeason(undefined, req.timeZone),
       layoutSeasons: result.rows.map(r => r.season),
     });
   } catch (err) {
@@ -668,7 +668,7 @@ router.get('/:gardenId/beds', async (req, res) => {
       if ('error' in parsed) return res.status(400).json({ error: parsed.error });
       season = parsed.value;
     } else {
-      season = currentSeason();
+      season = currentSeason(undefined, req.timeZone);
     }
 
     const result = await db.query<BedRow>(
@@ -715,9 +715,9 @@ router.post('/:gardenId/beds', writeLimiter, async (req, res) => {
       if ('error' in parsed) return res.status(400).json({ error: parsed.error });
       season = parsed.value;
     } else {
-      season = currentSeason();
+      season = currentSeason(undefined, req.timeZone);
     }
-    if (!isWritableSeason(season)) {
+    if (!isWritableSeason(season, undefined, req.timeZone)) {
       return res.status(400).json({ error: SEASON_TOO_FAR_ERROR });
     }
 
@@ -815,16 +815,18 @@ router.post('/:gardenId/beds/carry-forward', writeLimiter, async (req, res) => {
   }
   const fromSeason = parsedFrom.value;
 
-  let season = currentSeason();
+  let season = currentSeason(undefined, req.timeZone);
   if (rawToSeason !== undefined) {
     const parsedTo = validateSeason(rawToSeason);
     if ('error' in parsedTo) {
       return res.status(400).json({ error: parsedTo.error.replace(/^season/, 'toSeason') });
     }
     season = parsedTo.value;
-    if (season !== currentSeason() && season !== nextSeason()) {
+    const nowSeason = currentSeason(undefined, req.timeZone);
+    const upcomingSeason = nextSeason(undefined, req.timeZone);
+    if (season !== nowSeason && season !== upcomingSeason) {
       return res.status(400).json({
-        error: `toSeason must be the current season (${currentSeason()}) or next season (${nextSeason()})`,
+        error: `toSeason must be the current season (${nowSeason}) or next season (${upcomingSeason})`,
       });
     }
   }
@@ -934,7 +936,7 @@ router.patch('/:gardenId/beds/:bedId', writeLimiter, async (req, res) => {
     if (bedResult.rows.length === 0) {
       return res.status(404).json({ error: 'Bed not found' });
     }
-    if (!isWritableSeason(bedResult.rows[0].season)) {
+    if (!isWritableSeason(bedResult.rows[0].season, undefined, req.timeZone)) {
       return res.status(400).json({ error: SEASON_TOO_FAR_ERROR });
     }
     const currentType = bedResult.rows[0].type;

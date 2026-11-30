@@ -3,7 +3,8 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { usePlantingGuide } from '../hooks/usePlantingGuide';
-import { parseDay, todayPacific } from '../lib/guideDates';
+import { parseDay, today as getToday } from '../lib/guideDates';
+import { useTimeZone } from '../lib/timeZone';
 import { filterRows, hasWindows, rowKey, type GuideFilterState, type GuideView } from '../lib/guideModel';
 import { useMicroFeedback } from '../lib/microFeedback';
 import * as api from '../lib/api';
@@ -127,7 +128,8 @@ export default function PlantingGuidePage() {
   const [openRowKey, setOpenRowKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const today = todayPacific();
+  useTimeZone();
+  const today = getToday();
   const currentMonth = parseDay(today).m;
 
   // Plantings for every garden in the viewed season, for the Planned tag and

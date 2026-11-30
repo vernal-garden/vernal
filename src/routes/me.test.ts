@@ -204,6 +204,87 @@ describe('PATCH /api/me — zone', () => {
 
 // ── Test 4: PATCH / — frost dates ─────────────────────────────────────────────
 
+describe('time zone', () => {
+  let agent: ReturnType<typeof request.agent>;
+  let accountId: number;
+
+  beforeAll(async () => {
+    accountId = await createUser('me-tz@example.com');
+    agent = await loginAgent('me-tz@example.com');
+  });
+
+  const stored = async () => (await pool.query<{ time_zone: string; time_zone_set_by_user: boolean }>(
+    'SELECT time_zone, time_zone_set_by_user FROM accounts WHERE id = $1', [accountId],
+  )).rows[0];
+
+  it('GET /api/me and GET /api/auth/session return the default zone', async () => {
+    expect((await agent.get('/api/me')).body.data.timeZone).toBe('America/Los_Angeles');
+    expect((await agent.get('/api/auth/session')).body.data.timeZone).toBe('America/Los_Angeles');
+  });
+
+  it('an automatic zone is stored without marking it user-set', async () => {
+    const res = await agent.post('/api/auth/session/time-zone').send({ timeZone: 'America/Chicago' });
+    expect(res.status).toBe(200);
+    expect(res.body.data.timeZone).toBe('America/Chicago');
+    expect(await stored()).toEqual({ time_zone: 'America/Chicago', time_zone_set_by_user: false });
+  });
+
+  it('PATCH sets the zone and marks it user-set; a later automatic zone does not overwrite it', async () => {
+    const patch = await agent.patch('/api/me').send({ timeZone: 'Europe/Paris' });
+    expect(patch.status).toBe(200);
+    expect(patch.body.data.timeZone).toBe('Europe/Paris');
+    expect(await stored()).toEqual({ time_zone: 'Europe/Paris', time_zone_set_by_user: true });
+
+    const post = await agent.post('/api/auth/session/time-zone').send({ timeZone: 'Asia/Tokyo' });
+    expect(post.status).toBe(200);
+    expect(post.body.data.timeZone).toBe('Europe/Paris');
+    expect((await stored()).time_zone).toBe('Europe/Paris');
+    expect((await agent.get('/api/me')).body.data.timeZone).toBe('Europe/Paris');
+    expect((await agent.get('/api/auth/session')).body.data.timeZone).toBe('Europe/Paris');
+  });
+
+  it('rejects an invalid zone on both endpoints', async () => {
+    expect((await agent.patch('/api/me').send({ timeZone: 'Mars/Base' })).status).toBe(400);
+    expect((await agent.post('/api/auth/session/time-zone').send({ timeZone: 'Mars/Base' })).status).toBe(400);
+    expect((await agent.post('/api/auth/session/time-zone').send({})).status).toBe(400);
+  });
+
+  it('stores and returns a legacy zone name in its current form', async () => {
+    const patch = await agent.patch('/api/me').send({ timeZone: 'Asia/Calcutta' });
+    expect(patch.status).toBe(200);
+    expect(patch.body.data.timeZone).toBe('Asia/Kolkata');
+    expect((await stored()).time_zone).toBe('Asia/Kolkata');
+
+    const guest = request.agent(app);
+    await guest.post('/api/auth/guest');
+    const post = await guest.post('/api/auth/session/time-zone').send({ timeZone: 'America/Indianapolis' });
+    expect(post.status).toBe(200);
+    expect(post.body.data.timeZone).toBe('America/Indiana/Indianapolis');
+    expect((await guest.get('/api/auth/session')).body.data.timeZone).toBe('America/Indiana/Indianapolis');
+
+    // The current name is accepted as is.
+    const current = await guest.post('/api/auth/session/time-zone').send({ timeZone: 'Asia/Kolkata' });
+    expect(current.body.data.timeZone).toBe('Asia/Kolkata');
+  });
+
+  it('a guest zone is stored on the guest row', async () => {
+    const guest = request.agent(app);
+    await guest.post('/api/auth/guest');
+    const res = await guest.post('/api/auth/session/time-zone').send({ timeZone: 'Pacific/Auckland' });
+    expect(res.status).toBe(200);
+    expect(res.body.data.timeZone).toBe('Pacific/Auckland');
+    expect((await guest.get('/api/auth/session')).body.data.timeZone).toBe('Pacific/Auckland');
+    const { rows } = await pool.query(
+      `SELECT time_zone, time_zone_set_by_user FROM guest_sessions WHERE account_id IS NULL AND time_zone = 'Pacific/Auckland'`,
+    );
+    expect(rows).toEqual([{ time_zone: 'Pacific/Auckland', time_zone_set_by_user: false }]);
+  });
+
+  it('POST without a session is 401', async () => {
+    expect((await request(app).post('/api/auth/session/time-zone').send({ timeZone: 'Asia/Tokyo' })).status).toBe(401);
+  });
+});
+
 describe('PATCH /api/me — frost dates', () => {
   let agent: ReturnType<typeof request.agent>;
 
@@ -1344,7 +1425,7 @@ describe('/api/me/export', () => {
         await fs.rm(dir, { recursive: true, force: true });
       });
 
-      it('streams the ZIP named for its Pacific completion date', async () => {
+      it('streams the ZIP named for its completion date in the account zone (Pacific by default)', async () => {
         const jobId = await insertJob('complete', { expiresInDays: 3 });
         // 05:00 UTC on the 28th is still the 27th in Los Angeles.
         await pool.query(`UPDATE data_export_jobs SET completed_at = '2026-10-28T05:00:00Z' WHERE id = $1`, [jobId]);
@@ -1366,6 +1447,25 @@ describe('/api/me/export', () => {
         expect(res.headers['cache-control']).toBe('no-store');
         expect((res.body as Buffer).toString()).toBe('zip-bytes');
         expect(presignMock).not.toHaveBeenCalled();
+      });
+
+      it('names the ZIP in the account zone when it is not Pacific', async () => {
+        const jobId = await insertJob('complete', { expiresInDays: 3 });
+        await pool.query(`UPDATE data_export_jobs SET completed_at = '2026-10-28T05:00:00Z' WHERE id = $1`, [jobId]);
+        await pool.query(`UPDATE accounts SET time_zone = 'Europe/Paris' WHERE id = $1`, [accountId]);
+        const file = path.join(dir, 'exports', 'exports', String(accountId), `${jobId}.zip`);
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        await fs.writeFile(file, 'zip-bytes');
+        try {
+          const res = await agent.get('/api/me/export/download').buffer(true).parse((r, cb) => {
+            const chunks: Buffer[] = [];
+            r.on('data', (c: Buffer) => chunks.push(c));
+            r.on('end', () => cb(null, Buffer.concat(chunks)));
+          });
+          expect(res.headers['content-disposition']).toBe('attachment; filename="vernal-export-2026-10-28.zip"');
+        } finally {
+          await pool.query(`UPDATE accounts SET time_zone = 'America/Los_Angeles' WHERE id = $1`, [accountId]);
+        }
       });
     });
   });

@@ -104,7 +104,7 @@ export default function HomePage() {
   const [supporterPromptOpen, setSupporterPromptOpen] = useState(false);
 
   const resolvedId = activeId ?? (gardens.length > 0 ? gardens[0].id : null);
-  // Phase 50: one season for the whole page. Starts at currentSeasonPacific()
+  // Phase 50: one season for the whole page. Starts at the current season in the user's zone
   // and follows the server's currentSeason once the season list loads.
   // gardenSeasons.refetch() reloads the season list (e.g. after carry-forward).
   const gardenSeasons = useGardenSeasons(resolvedId);

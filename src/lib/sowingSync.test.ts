@@ -200,6 +200,25 @@ describe('syncSowingEvent', () => {
     ]);
   });
 
+  it("stamps noon in the owner's zone, mapping a legacy name and reading an unknown one as Pacific", async () => {
+    const { ownerId, gardenId, bedId } = await setup();
+    const cambiumSeedId = await createCambiumSeed();
+    await createPlanting(bedId, gardenId, { cambiumSeedId, daysAgo: 5 });
+    const key: SeedKey = { kind: 'cambium', id: cambiumSeedId };
+
+    // Postgres rejects 'Asia/Calcutta' in AT TIME ZONE; the sync uses Asia/Kolkata.
+    await pool.query(`UPDATE accounts SET time_zone = 'Asia/Calcutta' WHERE id = $1`, [ownerId]);
+    await syncSowingEventNow(pool, gardenId, key, SEASON);
+    const { rows } = await pool.query<{ t: Date }>(
+      `SELECT (${PACIFIC_TODAY} - 5 + time '12:00') AT TIME ZONE 'Asia/Kolkata' AS t`,
+    );
+    expect((await events(gardenId))[0].marked_done_at).toBe(rows[0].t.toISOString());
+
+    await pool.query(`UPDATE accounts SET time_zone = 'Mars/Base' WHERE id = $1`, [ownerId]);
+    await syncSowingEventNow(pool, gardenId, key, SEASON);
+    expect((await events(gardenId))[0].marked_done_at).toBe(await noonPacific(5));
+  });
+
   it('stamps the earliest planting date across two plantings', async () => {
     const { gardenId, bedId } = await setup();
     const cambiumSeedId = await createCambiumSeed();

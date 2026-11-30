@@ -7,7 +7,7 @@ import { writeLimiter } from '../middleware/rateLimiters';
 import { escapeLike, isNumericId } from '../lib/validation';
 import { LIMITS, withinCap } from '../lib/limits';
 import { currentSeason, isIsoDate } from '../lib/plantingSchedule';
-import { seasonOf, todayPacific } from '../lib/season';
+import { seasonOf, todayIn } from '../lib/season';
 import { invalidateMetrics } from '../lib/metricsCache';
 import { recomputeHarvestableCount } from '../lib/gardenBadges';
 import { storage, isStorageConfigError } from '../lib/storage';
@@ -24,10 +24,10 @@ router.use(requireSession);
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-// harvestDate is a calendar date. It's stored as noon Pacific on that date so
-// it reads back as the same date regardless of server or client time zone.
-const TZ = 'America/Los_Angeles';
-const LOCAL_DATE = `(h.harvested_at AT TIME ZONE '${TZ}')::date`;
+// harvestDate is a calendar date. It's stored as noon in the requester's time
+// zone (req.timeZone) on that date so it reads back as the same date. The zone
+// is always the bound parameter $3 of ENTRY_SELECT, never interpolated.
+const LOCAL_DATE = `(h.harvested_at AT TIME ZONE $3::text)::date`;
 
 const UNITS = ['g', 'kg', 'oz', 'lb', 'count'] as const;
 const MAX_QUANTITY = 100000;
@@ -78,7 +78,7 @@ const COMMON_NAME = 'CASE WHEN h.seed_id IS NOT NULL THEN s.common_name ELSE cs.
 const SCIENTIFIC_NAME =
   'CASE WHEN h.seed_id IS NOT NULL THEN s.scientific_name ELSE cs.scientific_name END';
 
-// $1 = account id (or null), $2 = session id. Only entries in a garden the
+// $1 = account id (or null), $2 = session id, $3 = time zone. Only entries in a garden the
 // session owns are ever visible.
 const ENTRY_SELECT = `
   SELECT h.id::text, h.garden_id::text, g.name AS garden_name,
@@ -206,9 +206,11 @@ async function fetchEntry(
   q: Queryable,
   entryId: number | string,
   session: SessionData,
+  timeZone: string,
 ): Promise<EntryRow | null> {
-  const { rows } = await q.query<EntryRow>(`${ENTRY_SELECT} AND h.id = $3`, [
+  const { rows } = await q.query<EntryRow>(`${ENTRY_SELECT} AND h.id = $4`, [
     ...owner(session),
+    timeZone,
     entryId,
   ]);
   return rows[0] ?? null;
@@ -273,6 +275,7 @@ function parseSeedKey(body: Record<string, unknown>): SeedKey | { error: string 
 function parseEntryBody(
   body: Record<string, unknown>,
   mode: 'create' | 'update',
+  timeZone: string,
 ): EntryInput | { error: string } {
   const input: EntryInput = {};
 
@@ -301,7 +304,7 @@ function parseEntryBody(
     if (!isIsoDate(body.harvestDate)) {
       return { error: 'harvestDate must be a YYYY-MM-DD date' };
     }
-    if (body.harvestDate > todayPacific()) {
+    if (body.harvestDate > todayIn(timeZone)) {
       return { error: 'harvestDate cannot be in the future' };
     }
     input.harvestDate = body.harvestDate;
@@ -498,7 +501,7 @@ router.get('/', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Garden not found' });
     }
 
-    const params: unknown[] = [...owner(session)];
+    const params: unknown[] = [...owner(session), req.timeZone];
     let sql = ENTRY_SELECT + filterSql(filters, params);
     if (cursor) {
       params.push(cursor[0], cursor[1]);
@@ -517,7 +520,7 @@ router.get('/', async (req: Request, res: Response) => {
        JOIN gardens g ON g.id = h.garden_id
        WHERE g.owner_id = $1 OR g.guest_session_id = $2
        ORDER BY season DESC`,
-      owner(session),
+      [...owner(session), req.timeZone],
     );
 
     return res.json({
@@ -558,7 +561,7 @@ router.get('/export.csv', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Garden not found' });
     }
 
-    const params: unknown[] = [...owner(session)];
+    const params: unknown[] = [...owner(session), req.timeZone];
     const sql =
       ENTRY_SELECT + filterSql(filters, params) + ' ORDER BY h.harvested_at DESC, h.id DESC';
     const { rows } = await db.query<EntryRow>(sql, params);
@@ -587,7 +590,7 @@ router.get('/export.csv', async (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="vernal-harvest-log-${todayPacific()}.csv"`,
+      `attachment; filename="vernal-harvest-log-${todayIn(req.timeZone)}.csv"`,
     );
     return res.send(lines.join('\r\n') + '\r\n');
   } catch (err) {
@@ -635,7 +638,7 @@ router.get('/plant-options', async (req: Request, res: Response) => {
               OR (CASE WHEN p.seed_id IS NOT NULL THEN s.scientific_name ELSE cs.scientific_name END) ILIKE $4 ESCAPE '\\')
        ORDER BY common_name, seed_id, cambium_seed_id
        LIMIT ${MAX_PLANT_OPTIONS}`,
-      [...owner(session), currentSeason(new Date()), pattern],
+      [...owner(session), currentSeason(new Date(), req.timeZone), pattern],
     );
 
     const { rows: personal } = await db.query<OptionRow>(
@@ -698,7 +701,7 @@ router.get('/:id', async (req: Request, res: Response) => {
   if (!isNumericId(id)) return res.status(400).json({ error: 'Invalid id' });
 
   try {
-    const entry = await fetchEntry(db, id, session);
+    const entry = await fetchEntry(db, id, session, req.timeZone);
     if (!entry) return res.status(404).json({ error: 'Harvest not found' });
     return res.json(formatEntry(entry));
   } catch (err) {
@@ -714,12 +717,12 @@ router.post('/', writeLimiter, async (req: Request, res: Response) => {
   const body = bodyOf(req);
   if (!body) return res.status(400).json({ error: 'body must be a JSON object' });
 
-  const input = parseEntryBody(body, 'create');
+  const input = parseEntryBody(body, 'create', req.timeZone);
   if ('error' in input) return res.status(400).json({ error: input.error });
 
   const gardenId = input.gardenId!;
   const seedKey = input.seedKey!;
-  const harvestDate = input.harvestDate ?? todayPacific();
+  const harvestDate = input.harvestDate ?? todayIn(req.timeZone);
   const season = seasonOf(harvestDate);
   const quantity = input.quantity ?? null;
   const unit = input.unit ?? null;
@@ -780,11 +783,14 @@ router.post('/', writeLimiter, async (req: Request, res: Response) => {
       sowingEventId = rows[0]?.id ?? null;
     }
 
+    // Noon in the owner's zone at write time, read back in the viewer's zone. Known limitation: shows a day
+    // off when read 12+ hours from the writing zone (pre-Phase-79 noon-Pacific rows seen from UTC+4 or later,
+    // e.g. Guam; users who move their zone 12+ hours). Real fix: a DATE column, planned after the beta.
     const { rows: inserted } = await client.query<{ id: number }>(
       `INSERT INTO harvest_entries
          (garden_id, bed_id, seed_id, cambium_seed_id, harvested_at, quantity, unit,
           quality_rating, notes, sowing_event_id)
-       VALUES ($1, $2, $3, $4, ($5::date + time '12:00') AT TIME ZONE '${TZ}', $6, $7, $8, $9, $10)
+       VALUES ($1, $2, $3, $4, ($5::date + time '12:00') AT TIME ZONE $11::text, $6, $7, $8, $9, $10)
        RETURNING id`,
       [
         gardenId,
@@ -797,6 +803,7 @@ router.post('/', writeLimiter, async (req: Request, res: Response) => {
         input.qualityRating ?? null,
         input.notes ?? null,
         sowingEventId,
+        req.timeZone,
       ],
     );
 
@@ -811,7 +818,7 @@ router.post('/', writeLimiter, async (req: Request, res: Response) => {
       await recomputeHarvestableCount(client, gardenId);
     }
 
-    const entry = await fetchEntry(client, inserted[0].id, session);
+    const entry = await fetchEntry(client, inserted[0].id, session, req.timeZone);
     await client.query('COMMIT');
     if (session.account) invalidateMetrics(session.account.id);
     return res.status(201).json(formatEntry(entry!));
@@ -834,7 +841,7 @@ router.patch('/:id', writeLimiter, async (req: Request, res: Response) => {
   const body = bodyOf(req);
   if (!body) return res.status(400).json({ error: 'body must be a JSON object' });
 
-  const input = parseEntryBody(body, 'update');
+  const input = parseEntryBody(body, 'update', req.timeZone);
   if ('error' in input) return res.status(400).json({ error: input.error });
   if (Object.keys(input).length === 0) {
     return res.status(400).json({ error: 'No fields to update' });
@@ -906,7 +913,13 @@ router.patch('/:id', writeLimiter, async (req: Request, res: Response) => {
     }
     if (input.harvestDate !== undefined) {
       values.push(input.harvestDate);
-      sets.push(`harvested_at = ($${values.length}::date + time '12:00') AT TIME ZONE '${TZ}'`);
+      values.push(req.timeZone);
+      // Noon in the owner's zone at write time, read back in the viewer's zone. Known limitation: shows a day
+      // off when read 12+ hours from the writing zone (pre-Phase-79 noon-Pacific rows seen from UTC+4 or later,
+      // e.g. Guam; users who move their zone 12+ hours). Real fix: a DATE column, planned after the beta.
+      sets.push(
+        `harvested_at = ($${values.length - 1}::date + time '12:00') AT TIME ZONE $${values.length}::text`,
+      );
     }
     if (input.quantity !== undefined) set('quantity', input.quantity);
     if (input.unit !== undefined) set('unit', input.unit);
@@ -922,7 +935,7 @@ router.patch('/:id', writeLimiter, async (req: Request, res: Response) => {
       );
     }
 
-    const entry = await fetchEntry(client, id, session);
+    const entry = await fetchEntry(client, id, session, req.timeZone);
     await client.query('COMMIT');
     if (session.account) invalidateMetrics(session.account.id);
     return res.json(formatEntry(entry!));
@@ -1009,7 +1022,7 @@ router.post('/:id/photos', ...photoGuards, photoBody, async (req: Request, res: 
 
   try {
     // Cheap checks before the encode; repeated under the row lock below.
-    const current = await fetchEntry(db, id, session);
+    const current = await fetchEntry(db, id, session, req.timeZone);
     if (!current) return res.status(404).json({ error: 'Harvest not found' });
     if (current.photos.length >= MAX_PHOTOS) {
       return res.status(409).json({ error: TOO_MANY_PHOTOS });
@@ -1054,7 +1067,7 @@ router.post('/:id/photos', ...photoGuards, photoBody, async (req: Request, res: 
         [id, JSON.stringify({ key })],
       );
 
-      const entry = await fetchEntry(client, id, session);
+      const entry = await fetchEntry(client, id, session, req.timeZone);
       // Cleared before COMMIT: if COMMIT errors the row may still have been
       // saved, and a stray object is safer than deleting a referenced photo.
       uploadedKey = null;
@@ -1104,7 +1117,7 @@ router.delete('/:id/photos', requireAuth, writeLimiter, async (req: Request, res
       JSON.stringify(existing.photos.filter((p) => p.key !== key)),
     ]);
 
-    const entry = await fetchEntry(client, id, session);
+    const entry = await fetchEntry(client, id, session, req.timeZone);
     const queuedIds = await queueR2Deletions(client, [{ bucket: 'public', path: key, isPrefix: false }]);
     await client.query('COMMIT');
 

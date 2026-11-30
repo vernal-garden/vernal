@@ -36,6 +36,7 @@ export function isCountedWrite(method: string, path: string): boolean {
 }
 
 const PACIFIC_DAY = new Intl.DateTimeFormat('en-US', {
+  // Owner-facing / program rule: stays Pacific (Phase 79).
   timeZone: 'America/Los_Angeles',
   year: 'numeric',
   month: '2-digit',

@@ -139,6 +139,7 @@ router.get('/accounts/:id', async (req, res) => {
 
 // Calendar boundaries (day / week / month buckets, "this month") are Pacific.
 // A fixed constant — safe to inline into SQL.
+// Owner-facing / program rule: stays Pacific (Phase 79).
 const TZ = 'America/Los_Angeles';
 const PAGE_SIZE = 50;
 const MAX_PAGE = 100_000;
@@ -1795,6 +1796,7 @@ const LIFETIME_CSV_HEADER = [
 ];
 
 const PACIFIC_DATE = new Intl.DateTimeFormat('en-CA', {
+  // Owner-facing / program rule: stays Pacific (Phase 79).
   timeZone: 'America/Los_Angeles',
   year: 'numeric',
   month: '2-digit',

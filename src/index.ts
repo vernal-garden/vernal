@@ -35,7 +35,10 @@ import configRouter from './routes/config';
 import { ConfigError, getServerConfig } from './lib/serverConfig';
 import { dbSslMode } from './lib/dbSsl';
 import { storage } from './lib/storage';
+import { db } from './lib/db';
+import { canonicalTimeZones } from './lib/season';
 import { sessionMiddleware } from './middleware/session';
+import { timeZoneMiddleware } from './middleware/timeZone';
 import { makeSameOriginGuard } from './middleware/sameOrigin';
 import { blockWhilePendingDeletion } from './middleware/pendingDeletion';
 import { termsGate } from './middleware/betaTerms';
@@ -134,6 +137,7 @@ app.use('/api', apiLimiters);
 app.use('/api/relay', sentryRelayRouter);
 app.use('/api', dbBackpressure);
 app.use(sessionMiddleware);
+app.use(timeZoneMiddleware);
 app.use('/api', blockWhilePendingDeletion);
 app.use('/api', termsGate);
 // After both gates, so a refused write is never counted.
@@ -188,6 +192,25 @@ app.use((err: Error, _req: express.Request, res: express.Response, _next: expres
   res.status(500).json({ error: 'Internal server error' });
 });
 
+// Warns about zones a user can store that this database's AT TIME ZONE rejects
+// (its tzdata may differ from the runtime's). Such a zone needs an entry in
+// ZONE_ALIASES; until then the nightly job reads it as Pacific.
+async function checkTimeZones(): Promise<void> {
+  try {
+    const { rows } = await db.query<{ name: string }>(
+      `SELECT z.name FROM unnest($1::text[]) AS z(name)
+       WHERE NOT EXISTS (SELECT 1 FROM pg_timezone_names t WHERE t.name = z.name)
+       ORDER BY z.name`,
+      [canonicalTimeZones()],
+    );
+    if (rows.length > 0) {
+      logger.warn('Time zones unknown to the database', { zones: rows.map((r) => r.name) });
+    }
+  } catch (err) {
+    logger.warn('Time zone startup check failed', { error: String(err) });
+  }
+}
+
 // ── Start ────────────────────────────────────────────────────────────────────
 // E2E_LISTEN is the one exception to "never listen under NODE_ENV=test": the
 // Playwright suite needs a real bound server (unlike Vitest/supertest, which
@@ -210,6 +233,7 @@ if (process.env.NODE_ENV !== 'test' || process.env.E2E_LISTEN === 'true') {
         logger.info(`Environment: ${process.env.NODE_ENV ?? 'production (NODE_ENV unset)'}`);
         // Only once storage is ready and the server is listening.
         startOwnerDigestCron();
+        void checkTimeZones();
       });
     })
     .catch((err: unknown) => {

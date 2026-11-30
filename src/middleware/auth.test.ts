@@ -32,6 +32,7 @@ function makeSession(overrides: Partial<SessionData> = {}): SessionData {
     expiresAt: new Date(),
     account: null,
     authenticatedAt: null,
+    timeZone: 'America/Los_Angeles',
     ...overrides,
   };
 }

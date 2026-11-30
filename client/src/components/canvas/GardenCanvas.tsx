@@ -14,7 +14,8 @@ import { isHarvestReady, stageLabel } from '../../lib/growthStages';
 import { cropClass, illustrationFile, illustrationUrl } from '../../lib/illustrations';
 import { fitViewBox } from '../../lib/illustrationFit';
 import { useIllustration } from '../../lib/illustrationImages';
-import { shortDate, todayPacific } from '../../lib/guideDates';
+import { shortDate, today as getToday } from '../../lib/guideDates';
+import { useTimeZone } from '../../lib/timeZone';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { drawStageMark, markerTier } from './stageMarks';
 import { PLANTS_HERE_MAX, isSamePlant, lastStartMethod, plantCount, plantsLabel, prefillQuantity } from '../../lib/placement';
@@ -124,7 +125,7 @@ interface Props {
     qty: number,
     startMethod: StartMethod,
     date: string,
-    // True only when the date differs from today (Pacific).
+    // True only when the date differs from today.
     dateEdited: boolean,
     // Phase 76b: 'planned' ignores date and dateEdited.
     state: PlantingState,
@@ -714,6 +715,8 @@ const GardenCanvas = forwardRef<GardenCanvasRef, Props>(({
   bedsLoadedKey,
 }, ref) => {
   useRegisterCanvas();
+  // Re-render on a zone change so the "Sowing" vs "Sown" wording re-reads today.
+  useTimeZone();
   const stageRef = useRef<Konva.Stage>(null);
   const [scale, setScale] = useState(1);
   const [size, setSize] = useState({ w: window.innerWidth, h: window.innerHeight });
@@ -2132,7 +2135,7 @@ const GardenCanvas = forwardRef<GardenCanvasRef, Props>(({
           setBlockedHoverSynced(null);
           setPlacementQty(prefillQuantity(selBed.type, armed.spacingOnRecord));
           setPlacementStartMethod(lastStartMethod(plantingsByBedIdRef.current, armed));
-          setPlacementDate(todayPacific());
+          setPlacementDate(getToday());
           setPlacementNotInGround(false);
           return;
         }
@@ -2358,7 +2361,7 @@ const GardenCanvas = forwardRef<GardenCanvasRef, Props>(({
           <button
             onClick={() => {
               // A cleared field means today.
-              const today = todayPacific();
+              const today = getToday();
               const date = placementDate || today;
               onConfirmPlacement(
                 pendingPlacement.bedId,
@@ -2418,7 +2421,7 @@ const GardenCanvas = forwardRef<GardenCanvasRef, Props>(({
     const planned = planting.state === 'planned';
     // Phase 70: "Sown Mar 4", or "Sowing Mar 4" while the date is ahead.
     // Growing rows always have a date; planned rows use PLANNED_LINE instead.
-    const future = !planned && planting.plantingDate! > todayPacific();
+    const future = !planned && planting.plantingDate! > getToday();
     const startVerb = planting.startMethod === 'transplanted'
       ? (future ? 'Transplanting' : 'Transplanted')
       : (future ? 'Sowing' : 'Sown');
@@ -2436,7 +2439,7 @@ const GardenCanvas = forwardRef<GardenCanvasRef, Props>(({
       const stillOpen = () => pendingInspectRef.current?.plantingId === planting.id;
       try {
         // A cleared field means today, as when placing.
-        await onMarkStarted(planting, marking.plantingDate || todayPacific());
+        await onMarkStarted(planting, marking.plantingDate || getToday());
         if (!stillOpen()) return;
         setMarkBusy(false);
         setMarkEdit(null);
@@ -2456,7 +2459,7 @@ const GardenCanvas = forwardRef<GardenCanvasRef, Props>(({
         await onUpdateStart(planting, {
           startMethod: editing.startMethod,
           // A cleared field means today, as when placing.
-          plantingDate: editing.plantingDate || todayPacific(),
+          plantingDate: editing.plantingDate || getToday(),
         });
         if (!stillOpen()) return;
         setStartBusy(false);
@@ -2597,7 +2600,7 @@ const GardenCanvas = forwardRef<GardenCanvasRef, Props>(({
                         type="button"
                         onClick={() => {
                           setMarkError(null);
-                          setMarkEdit({ plantingId: planting.id, plantingDate: todayPacific() });
+                          setMarkEdit({ plantingId: planting.id, plantingDate: getToday() });
                         }}
                         style={{ ...popoverLinkStyle, padding: 0, border: 'none', background: 'transparent', cursor: 'pointer', fontFamily: 'inherit', flexShrink: 0 }}
                       >

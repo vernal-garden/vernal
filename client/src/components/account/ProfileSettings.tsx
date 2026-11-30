@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { patch } from '../../lib/api';
+import { browserTimeZone, setTimeZone, timeZoneGroups } from '../../lib/timeZone';
 import type { AccountData } from './types';
 import {
   cardSt,
@@ -22,11 +23,15 @@ export default function ProfileSettings({ account, onUpdate }: Props) {
   const [displayName, setDisplayName] = useState(account.displayName ?? '');
   const [zone, setZone] = useState(account.zone);
   const [zoneLocationLabel, setZoneLocationLabel] = useState(account.zoneLocationLabel);
+  const [timeZone, setTimeZoneChoice] = useState(account.timeZone);
   const [lastSpringFrostDate, setLastSpringFrostDate] = useState<string | null>(account.lastSpringFrostDate);
   const [firstFallFrostDate, setFirstFallFrostDate] = useState<string | null>(account.firstFallFrostDate);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
+
+  const deviceZone = browserTimeZone();
+  const groups = useMemo(() => timeZoneGroups(deviceZone, undefined, account.timeZone), [deviceZone, account.timeZone]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -37,6 +42,7 @@ export default function ProfileSettings({ account, onUpdate }: Props) {
     if (displayName.trim() !== (account.displayName ?? '')) body.displayName = displayName.trim();
     if (zone.trim() !== account.zone) body.zone = zone.trim();
     if (zoneLocationLabel.trim() !== account.zoneLocationLabel) body.zoneLocationLabel = zoneLocationLabel.trim();
+    if (timeZone !== account.timeZone) body.timeZone = timeZone;
     if (lastSpringFrostDate !== account.lastSpringFrostDate) body.lastSpringFrostDate = lastSpringFrostDate;
     if (firstFallFrostDate !== account.firstFallFrostDate) body.firstFallFrostDate = firstFallFrostDate;
 
@@ -46,6 +52,7 @@ export default function ProfileSettings({ account, onUpdate }: Props) {
     try {
       const res = await patch<{ data: Partial<AccountData> }>('/api/me', body);
       onUpdate(res!.data);
+      if (res!.data.timeZone) setTimeZone(res!.data.timeZone);
       setSuccess(true);
     } catch (err) {
       setError(apiErrorMessage(err, 'Could not save your profile.'));
@@ -97,6 +104,31 @@ export default function ProfileSettings({ account, onUpdate }: Props) {
               onChange={(e) => setZoneLocationLabel(e.target.value)}
               style={inputSt}
             />
+          </div>
+
+          <div>
+            <label htmlFor="timeZone" style={labelSt}>Time zone</label>
+            <select
+              id="timeZone"
+              aria-describedby="timeZoneHelp"
+              value={timeZone}
+              onChange={(e) => setTimeZoneChoice(e.target.value)}
+              style={inputSt}
+            >
+              <optgroup label="United States">
+                {groups.us.map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
+              </optgroup>
+              <optgroup label="Other time zones">
+                {groups.other.map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
+              </optgroup>
+            </select>
+            <p id="timeZoneHelp" style={{ margin: 'var(--sp-1) 0 0', fontFamily: 'var(--font-ui)', fontSize: 12, color: 'var(--c-text-2)' }}>
+              Sets when your day and your growing season begin.
+            </p>
           </div>
 
           <div>

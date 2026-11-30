@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as api from '../lib/api';
-import { currentSeasonPacific } from '../lib/guideDates';
+import { currentSeason } from '../lib/guideDates';
+import { useTimeZone } from '../lib/timeZone';
 
 export interface BedGrid {
   x: number;
@@ -46,9 +47,10 @@ export interface Garden {
   beds: Bed[];
 }
 
-// season defaults to the current Pacific-year season; pass a past season to
+// season defaults to the current season in the user's time zone; pass a past season to
 // load that season's layout with the same code.
-export function useGarden(id: string | null, season: number = currentSeasonPacific()) {
+export function useGarden(id: string | null, season: number = currentSeason()) {
+  useTimeZone(); // re-render, and re-read the default season, when the zone changes
   const [garden, setGarden] = useState<Garden | null>(null);
   const [beds, setBeds] = useState<Bed[]>([]);
   const [loading, setLoading] = useState(false);

@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { currentSeason, isWritableSeason, nextSeason, seasonOf, todayPacific } from './season';
+import {
+  canonicalTimeZone, canonicalTimeZones, currentSeason, isValidTimeZone, isWritableSeason, nextSeason,
+  seasonOf, todayIn, todayPacific, ZONE_ALIASES,
+} from './season';
 
 describe('todayPacific', () => {
   it('gives the previous Pacific day just after midnight UTC', () => {
@@ -51,5 +54,60 @@ describe('isWritableSeason', () => {
 
   it('rejects seasons beyond next', () => {
     expect(isWritableSeason(2028, now)).toBe(false);
+  });
+});
+
+describe('time zones', () => {
+  const newYear = new Date('2027-01-01T07:30:00Z'); // 2026-12-31 23:30 Pacific
+
+  it('currentSeason follows the zone', () => {
+    expect(currentSeason(newYear)).toBe(2026);
+    expect(currentSeason(newYear, 'America/New_York')).toBe(2027);
+    expect(currentSeason(newYear, 'Pacific/Honolulu')).toBe(2026);
+  });
+
+  it('todayIn rolls over at local midnight', () => {
+    expect(todayIn('America/New_York', new Date('2026-03-10T03:59:00Z'))).toBe('2026-03-09');
+    expect(todayIn('America/New_York', new Date('2026-03-10T04:01:00Z'))).toBe('2026-03-10');
+  });
+
+  it('nextSeason and isWritableSeason honour the zone', () => {
+    expect(nextSeason(newYear, 'America/New_York')).toBe(2028);
+    expect(isWritableSeason(2028, newYear, 'America/New_York')).toBe(true);
+    expect(isWritableSeason(2028, newYear)).toBe(false);
+  });
+
+  it('isValidTimeZone accepts real zones only', () => {
+    expect(isValidTimeZone('America/New_York')).toBe(true);
+    expect(isValidTimeZone('UTC')).toBe(true);
+    expect(isValidTimeZone('Mars/Base')).toBe(false);
+    expect(isValidTimeZone('')).toBe(false);
+    expect(isValidTimeZone(5)).toBe(false);
+    expect(isValidTimeZone(null)).toBe(false);
+  });
+
+  it('canonicalTimeZone maps legacy names to their current form', () => {
+    expect(canonicalTimeZone('America/Indianapolis')).toBe('America/Indiana/Indianapolis');
+    expect(canonicalTimeZone('Asia/Calcutta')).toBe('Asia/Kolkata');
+    expect(canonicalTimeZone('Europe/Kiev')).toBe('Europe/Kyiv');
+    // Current names pass through, even where Intl lists only the legacy form.
+    expect(canonicalTimeZone('Asia/Kolkata')).toBe('Asia/Kolkata');
+    expect(canonicalTimeZone('America/Indiana/Indianapolis')).toBe('America/Indiana/Indianapolis');
+    expect(canonicalTimeZone('America/New_York')).toBe('America/New_York');
+    expect(canonicalTimeZone('UTC')).toBe('UTC');
+    expect(canonicalTimeZone('Mars/Base')).toBeNull();
+    expect(canonicalTimeZone(undefined)).toBeNull();
+    expect(isValidTimeZone('Asia/Kolkata')).toBe(true);
+  });
+
+  it('every alias maps a zone Intl accepts to one with the same offset', () => {
+    const offset = (tz: string) => new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, timeZoneName: 'longOffset',
+    }).format(new Date('2027-01-15T12:00:00Z'));
+    for (const [legacy, current] of Object.entries(ZONE_ALIASES)) {
+      expect(offset(current)).toBe(offset(legacy));
+      expect(canonicalTimeZones()).toContain(current);
+      expect(canonicalTimeZones()).not.toContain(legacy);
+    }
   });
 });

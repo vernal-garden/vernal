@@ -9,7 +9,6 @@ import { getServerConfig } from '../lib/serverConfig';
 import { exportKey } from '../lib/exportWorker';
 import { harvestableCountSql } from '../lib/gardenBadges';
 import { STAGE_BOUNDS } from '../lib/growthStages';
-import { currentSeason } from '../lib/season';
 import { runSowingReminders } from '../lib/sowingReminders';
 
 // The only writer of plantings.growth_stage_pct, growth_stage, harvest_ready,
@@ -19,7 +18,8 @@ import { runSowingReminders } from '../lib/sowingReminders';
 // stage it has shown through PATCH /api/gardens/:gardenId/plantings/displayed-stage.
 //
 // A planting grows from its planting_date, or failing that from the Pacific
-// date it was created. Sowing events play no part. A sown planting's maturity
+// date it was created (a legacy fallback, kept Pacific). "Today" and the current
+// season are the garden owner's (account, else guest session) time zone. Sowing events play no part. A sown planting's maturity
 // (and harvest window) includes its seed's weeks_to_transplant, since it
 // starts as a seed rather than a transplant. A seed with no maturity days gives
 // stage 1 with null pct and is never harvest-ready. A transplanted planting is
@@ -29,26 +29,43 @@ import { runSowingReminders } from '../lib/sowingReminders';
 // stage and pct, no harvest window, never harvest-ready. With plantingIds, only those plantings are derived.
 type Queryable = Pick<PoolClient, 'query'>;
 
+// The owner zone for a statement over many gardens. Zones are stored in their
+// current IANA form, but one Postgres doesn't know (a legacy alias, a name from
+// newer tzdata) would fail AT TIME ZONE for every garden, so it falls back to
+// Pacific. pg_timezone_names is read once per statement (about 10 ms) and
+// hash-joined, never per row. Needs oa (accounts) and og (guest_sessions).
+const KNOWN_ZONES_CTE = `known_zones AS MATERIALIZED (SELECT name FROM pg_timezone_names)`;
+const KNOWN_ZONE_JOIN = `LEFT JOIN known_zones kz ON kz.name = COALESCE(oa.time_zone, og.time_zone)`;
+const OWNER_ZONE = `COALESCE(kz.name, 'America/Los_Angeles')`;
+
 export async function deriveGrowth(
-  opts: { plantingIds?: number[]; db?: Queryable } = {},
+  opts: { plantingIds?: number[]; db?: Queryable; now?: Date } = {},
 ): Promise<{ affected: number }> {
   const q = opts.db ?? db;
   const result = await q.query(
     `
-    WITH anchor AS (
+    WITH ${KNOWN_ZONES_CTE},
+    anchor AS (
       SELECT p.id AS planting_id,
         p.indicator_dismissed_at,
         p.season,
         p.start_method,
         p.state,
+        -- Legacy fallback for a null planting_date stays Pacific (as in plantings.ts).
         COALESCE(p.planting_date,
           (p.created_at AT TIME ZONE 'America/Los_Angeles')::date) AS sow_date,
+        ($5::timestamptz AT TIME ZONE z.tz)::date AS today,
         -- NULL + n stays NULL, so a seed without maturity days stays NULL.
         NULLIF(COALESCE(ps.maturity_days_min, ps.maturity_days_max,
           cs.maturity_days_min, cs.maturity_days_max), 0) + i.indoor_days AS maturity,
         COALESCE(ps.maturity_days_max, ps.maturity_days_min,
           cs.maturity_days_max, cs.maturity_days_min) + i.indoor_days AS window_days
       FROM plantings p
+      JOIN gardens g ON g.id = p.garden_id
+      LEFT JOIN accounts oa ON oa.id = g.owner_id
+      LEFT JOIN guest_sessions og ON og.id = g.guest_session_id
+      ${KNOWN_ZONE_JOIN}
+      CROSS JOIN LATERAL (SELECT ${OWNER_ZONE} AS tz) z
       LEFT JOIN seeds ps ON ps.id = p.seed_id
       LEFT JOIN cambium.seeds cs ON cs.id = p.cambium_seed_id
       -- Weeks spent indoors before transplant count toward a sown planting's
@@ -58,14 +75,14 @@ export async function deriveGrowth(
           THEN COALESCE(ps.weeks_to_transplant, cs.weeks_to_transplant, 0) * 7
           ELSE 0 END AS indoor_days
       ) i
-      WHERE ($5::bigint[] IS NULL OR p.id = ANY($5::bigint[]))
+      WHERE ($4::bigint[] IS NULL OR p.id = ANY($4::bigint[]))
     ),
     calc AS (
       SELECT a.*,
         -- GREATEST/LEAST skip NULLs, so guard no-maturity rows.
         CASE WHEN a.state = 'growing' AND a.maturity IS NOT NULL THEN
           ROUND(LEAST(100.0, GREATEST(0.0,
-            ((NOW() AT TIME ZONE 'America/Los_Angeles')::date - a.sow_date)::NUMERIC
+            (a.today - a.sow_date)::NUMERIC
               / a.maturity * 100
           )), 2)
         END AS pct
@@ -87,7 +104,7 @@ export async function deriveGrowth(
         )::smallint END AS stage,
         COALESCE(c.pct >= $3::numeric, false)
           AND c.indicator_dismissed_at IS NULL
-          AND c.season = $4::int AS ready,
+          AND c.season = EXTRACT(year FROM c.today)::int AS ready,
         CASE WHEN c.pct IS NOT NULL THEN c.sow_date + c.window_days + 14 END AS window_end
       FROM calc c
     )
@@ -108,16 +125,28 @@ export async function deriveGrowth(
       STAGE_BOUNDS.seedling,
       STAGE_BOUNDS.vegetative,
       STAGE_BOUNDS.ready,
-      currentSeason(),
       opts.plantingIds ?? null,
+      opts.now ?? new Date(),
     ],
   );
   return { affected: result.rowCount ?? 0 };
 }
 
 // Must run after deriveGrowth — reads harvest_ready values it just wrote.
-export async function refreshGardenBadges(): Promise<{ affected: number }> {
+// Companion warnings count the garden's current season in its owner's zone.
+export async function refreshGardenBadges(
+  { now = new Date() }: { now?: Date } = {},
+): Promise<{ affected: number }> {
   const result = await db.query(`
+    WITH ${KNOWN_ZONES_CTE},
+    zones AS (
+      SELECT g2.id,
+        EXTRACT(year FROM $2::timestamptz AT TIME ZONE ${OWNER_ZONE})::int AS season
+      FROM gardens g2
+      LEFT JOIN accounts oa ON oa.id = g2.owner_id
+      LEFT JOIN guest_sessions og ON og.id = g2.guest_session_id
+      ${KNOWN_ZONE_JOIN}
+    )
     UPDATE gardens g SET
       harvestable_count = ${harvestableCountSql('g.id')},
       has_companion_warnings = EXISTS (
@@ -138,11 +167,13 @@ export async function refreshGardenBadges(): Promise<{ affected: number }> {
           AND c.status = 'active'
         WHERE p1.garden_id = g.id
           AND p1.cambium_seed_id IS NOT NULL
-          AND p1.season = $2::int
+          AND p1.season = z.season
           AND p2.season = p1.season
       ),
       updated_at = NOW()
-  `, [COMPANION_CONFIDENCE_THRESHOLD, currentSeason()]);
+    FROM zones z
+    WHERE z.id = g.id
+  `, [COMPANION_CONFIDENCE_THRESHOLD, now]);
   return { affected: result.rowCount ?? 0 };
 }
 
@@ -303,11 +334,21 @@ export async function purgeReadNotifications(): Promise<{ affected: number }> {
 }
 
 // A sowing reminder is only checked against its own season, so earlier
-// seasons' rows are no longer needed.
-export async function purgeOldSowingReminders(): Promise<{ affected: number }> {
+// seasons' rows are no longer needed. "Earlier" is judged in each garden
+// owner's time zone.
+export async function purgeOldSowingReminders(
+  { now = new Date() }: { now?: Date } = {},
+): Promise<{ affected: number }> {
   const result = await db.query(
-    'DELETE FROM sowing_reminders_sent WHERE season < $1',
-    [currentSeason()],
+    `WITH ${KNOWN_ZONES_CTE}
+     DELETE FROM sowing_reminders_sent s
+      USING gardens g
+      LEFT JOIN accounts oa ON oa.id = g.owner_id
+      LEFT JOIN guest_sessions og ON og.id = g.guest_session_id
+      ${KNOWN_ZONE_JOIN}
+      WHERE g.id = s.garden_id
+        AND s.season < EXTRACT(year FROM $1::timestamptz AT TIME ZONE ${OWNER_ZONE})::int`,
+    [now],
   );
   return { affected: result.rowCount ?? 0 };
 }
@@ -593,11 +634,11 @@ async function runNightlyTasks(): Promise<void> {
 
   const tasks: Array<[string, () => Promise<{ affected: number; failed?: number }>]> = [
     ['deriveGrowth', () => deriveGrowth()],
-    ['refreshGardenBadges', refreshGardenBadges],
+    ['refreshGardenBadges', () => refreshGardenBadges()],
     ['sowingReminders', () => runSowingReminders()],
     ['purgeExpiredGuests', purgeExpiredGuests],
     ['purgeReadNotifications', purgeReadNotifications],
-    ['purgeOldSowingReminders', purgeOldSowingReminders],
+    ['purgeOldSowingReminders', () => purgeOldSowingReminders()],
     ['purgeStripeEvents', purgeStripeEvents],
     ['purgeOldOwnerEvents', purgeOldOwnerEvents],
     ['purgeOldUsageEvents', purgeOldUsageEvents],

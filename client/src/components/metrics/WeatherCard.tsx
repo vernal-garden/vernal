@@ -3,6 +3,7 @@ import type { PaidMetrics } from '../../types/metrics';
 import type { WeatherInsight } from '../../types/weather';
 import { formatInsight } from '../../lib/weatherInsights';
 import { formatPrecip, formatTemp, precipRoundsToZero } from '../../lib/units';
+import { getTimeZone, useTimeZone } from '../../lib/timeZone';
 import WeatherCredit from '../weather/WeatherCredit';
 import { bodyTextStyle, cardStyle, cardTitleStyle, linkStyle, listStyle, secondaryTextStyle } from './styles';
 
@@ -10,13 +11,18 @@ const PROVIDER_LABEL: Record<string, string> = {
   pws_tempest: 'Tempest WeatherFlow',
 };
 
-const SYNC_FORMAT = new Intl.DateTimeFormat('en-US', {
-  timeZone: 'America/Los_Angeles',
-  month: 'short',
-  day: 'numeric',
-  hour: 'numeric',
-  minute: '2-digit',
-});
+// One formatter per zone; the zone can change after load, so it is read at format time.
+const syncFormats = new Map<string, Intl.DateTimeFormat>();
+
+function syncFormat(): Intl.DateTimeFormat {
+  const timeZone = getTimeZone();
+  let f = syncFormats.get(timeZone);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-US', { timeZone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    syncFormats.set(timeZone, f);
+  }
+  return f;
+}
 
 // The week line already gives the range, so temp_swing and steady are skipped.
 const CARD_INSIGHT_KINDS: ReadonlySet<WeatherInsight['kind']> = new Set([
@@ -29,7 +35,7 @@ const MAX_INSIGHTS = 2;
 
 function formatSync(iso: string): string | null {
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? null : SYNC_FORMAT.format(d);
+  return Number.isNaN(d.getTime()) ? null : syncFormat().format(d);
 }
 
 function sourceLine(weather: PaidMetrics['weather'], localWeather: boolean): string | null {
@@ -69,6 +75,7 @@ export default function WeatherCard({
   // False when the server has no public weather service: only the station's data is shown.
   localWeather: boolean;
 }) {
+  useTimeZone();
   const source = sourceLine(weather, localWeather);
   const week = weekLine(weather);
   const insights = weather.insights

@@ -4,7 +4,8 @@ import { useAuth } from '../context/AuthContext';
 import { useGardenList } from '../hooks/useGardenList';
 import { formatQuantity, harvestQuery, parseSeedParam, seedParamOf } from '../hooks/useHarvests';
 import { get } from '../lib/api';
-import { MONTH_SHORT, parseDay, todayPacific } from '../lib/guideDates';
+import { MONTH_SHORT, parseDay, today } from '../lib/guideDates';
+import { useTimeZone } from '../lib/timeZone';
 import { filterSearch, type HarvestFilters } from '../lib/harvestFilters';
 import { track } from '../lib/track';
 import type { HarvestEntry, HarvestListResponse, SeedParam } from '../types/harvest';
@@ -57,6 +58,7 @@ export default function HarvestPrintPage() {
 }
 
 function HarvestPrint() {
+  useTimeZone();
   const [searchParams] = useSearchParams();
   const { gardens } = useGardenList();
 
@@ -173,7 +175,7 @@ function HarvestPrint() {
   }, [gardenId, gardens, seeds, entries, q]);
 
   // Back to the log with the same filters (all seasons, the date range as custom).
-  const currentYear = parseDay(todayPacific()).y;
+  const currentYear = parseDay(today()).y;
   const backFilters: HarvestFilters = {
     season: 'all',
     gardenId,

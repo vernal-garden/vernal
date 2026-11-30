@@ -1,7 +1,7 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import crypto from 'crypto';
 import { Pool } from 'pg';
-import { verifySignedToken, rotateLiveSessionToken, claimSession, createGuestSession, findSession } from './sessions';
+import { verifySignedToken, rotateLiveSessionToken, claimSession, createGuestSession, findSession, migrateGuestData } from './sessions';
 import { hashToken } from './tokens';
 
 function sign(token: string): string {
@@ -166,5 +166,40 @@ describe('authenticated_at', () => {
 
     const guest = await createGuestSession();
     expect((await findSession(guest.signedToken))!.authenticatedAt).toBeNull();
+  });
+});
+
+describe('migrateGuestData time zone', () => {
+  async function migrate(setByUser: boolean): Promise<string> {
+    const { rows: acct } = await pool.query<{ id: number }>(
+      `INSERT INTO accounts (email, zone, zone_location_label, time_zone, time_zone_set_by_user)
+       VALUES ($1, '7b', 'Test City', 'America/Denver', $2) RETURNING id`,
+      [`mig-tz-${crypto.randomBytes(6).toString('hex')}@example.com`, setByUser],
+    );
+    const { rows: gs } = await pool.query<{ id: string }>(
+      `INSERT INTO guest_sessions (token_hash, expires_at, time_zone)
+       VALUES ($1, now() + interval '1 hour', 'Asia/Tokyo') RETURNING id`,
+      [hashToken('mig-tz-' + crypto.randomBytes(8).toString('hex'))],
+    );
+    const client = await pool.connect();
+    try {
+      await migrateGuestData(client, gs[0].id, Number(acct[0].id));
+    } finally {
+      client.release();
+    }
+    const { rows } = await pool.query<{ time_zone: string; time_zone_set_by_user: boolean }>(
+      'SELECT time_zone, time_zone_set_by_user FROM accounts WHERE id = $1',
+      [acct[0].id],
+    );
+    expect(rows[0].time_zone_set_by_user).toBe(setByUser);
+    return rows[0].time_zone;
+  }
+
+  it('carries the guest zone onto an account that has not chosen one', async () => {
+    expect(await migrate(false)).toBe('Asia/Tokyo');
+  });
+
+  it('keeps the zone an account owner chose', async () => {
+    expect(await migrate(true)).toBe('America/Denver');
   });
 });

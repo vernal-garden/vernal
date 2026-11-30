@@ -27,7 +27,8 @@ import {
 } from '../lib/emailVerification';
 import { passport } from '../lib/oauth/index';
 import type { OAuthUser } from '../lib/oauth/providers/google';
-import { requireAuth } from '../middleware/auth';
+import { requireAuth, requireSession } from '../middleware/auth';
+import { canonicalTimeZone } from '../lib/season';
 import { requireMail } from '../middleware/requireMail';
 import { isMailEnabled, secureCookies } from '../lib/serverConfig';
 import {
@@ -41,6 +42,7 @@ import {
   passwordResetLimiter,
   passwordResetInspectLimiter,
   guestCreateLimiter,
+  writeLimiter,
   consumeResetEmailQuota,
   byIp,
 } from '../middleware/rateLimiters';
@@ -180,7 +182,7 @@ authRouter.get('/session', async (req: Request, res: Response): Promise<void> =>
   if (req.session.isGuest) {
     const expiresAt = req.session.expiresAt;
     const daysRemaining = Math.ceil((expiresAt.getTime() - Date.now()) / 86_400_000);
-    res.json({ data: { authenticated: false, isGuest: true, expiresAt, daysRemaining } });
+    res.json({ data: { authenticated: false, isGuest: true, expiresAt, daysRemaining, timeZone: req.session.timeZone } });
     return;
   }
 
@@ -203,8 +205,44 @@ authRouter.get('/session', async (req: Request, res: Response): Promise<void> =>
         termsVersion: TERMS_VERSION,
       },
       pendingGuestData,
+      timeZone: req.session.timeZone,
     },
   });
+});
+
+// POST /api/auth/session/time-zone
+// The browser's own zone, sent automatically. It never replaces a zone the user
+// chose (time_zone_set_by_user), and does not mark the row as user-chosen.
+authRouter.post('/session/time-zone', requireSession, writeLimiter, async (req: Request, res: Response): Promise<void> => {
+  // Stored in its current IANA form: Postgres may not know a legacy name.
+  const timeZone = canonicalTimeZone(((req.body ?? {}) as { timeZone?: unknown }).timeZone);
+  if (timeZone === null) {
+    res.status(400).json({ error: 'timeZone must be a valid IANA time zone' });
+    return;
+  }
+  try {
+    const accountId = req.session!.account?.id;
+    // req.timeZone predates this write, so the stored zone is read back from the row.
+    const { rows } = accountId !== undefined
+      ? await db.query<{ time_zone: string }>(
+          `UPDATE accounts SET time_zone = CASE WHEN time_zone_set_by_user THEN time_zone ELSE $1 END
+           WHERE id = $2 RETURNING time_zone`,
+          [timeZone, accountId],
+        )
+      : await db.query<{ time_zone: string }>(
+          `UPDATE guest_sessions SET time_zone = CASE WHEN time_zone_set_by_user THEN time_zone ELSE $1 END
+           WHERE id = $2 RETURNING time_zone`,
+          [timeZone, req.session!.id],
+        );
+    if (rows.length === 0) {
+      res.status(401).json({ error: 'Session required' });
+      return;
+    }
+    res.json({ data: { timeZone: rows[0].time_zone } });
+  } catch (err) {
+    logger.error('POST /auth/session/time-zone failed', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 // DELETE /api/auth/session

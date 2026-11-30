@@ -304,9 +304,9 @@ const README_FILES: [string, string][] = [
   ['usage_events.json', 'which features you used, and when'],
 ];
 
-function readme(): string {
+function readme(timeZone: string): string {
   const exportedOn = new Date().toLocaleDateString('en-US', {
-    timeZone: 'America/Los_Angeles',
+    timeZone,
     dateStyle: 'long',
   });
   const list = README_FILES.map(([name, what]) => `${name} - ${what}`).join('\n');
@@ -323,6 +323,7 @@ async function streamExport(
   client: PoolClient,
   accountId: number,
   key: string,
+  timeZone: string,
 ): Promise<void> {
   const small = await collectSmallFiles(client, accountId);
 
@@ -395,7 +396,7 @@ async function streamExport(
       await append(file.name, source);
       source = null;
     }
-    await append('README.txt', readme());
+    await append('README.txt', readme(timeZone));
     await step(archive.finalize());
     await step(uploaded);
   } catch (err) {
@@ -411,10 +412,11 @@ async function streamExport(
 // by the request handler, so it must never throw.
 export async function processExportJob(jobId: number): Promise<void> {
   try {
-    const { rows } = await db.query<{ account_id: number }>(
-      `UPDATE data_export_jobs SET status = 'processing'
-       WHERE id = $1 AND status = 'pending'
-       RETURNING account_id`,
+    const { rows } = await db.query<{ account_id: number; time_zone: string }>(
+      `UPDATE data_export_jobs j SET status = 'processing'
+       FROM accounts a
+       WHERE j.id = $1 AND j.status = 'pending' AND a.id = j.account_id
+       RETURNING j.account_id, a.time_zone`,
       [jobId],
     );
     if (rows.length === 0) {
@@ -429,7 +431,7 @@ export async function processExportJob(jobId: number): Promise<void> {
     let failed: Error | undefined;
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-      await streamExport(client, accountId, key);
+      await streamExport(client, accountId, key, rows[0].time_zone);
       await client.query('COMMIT');
     } catch (err) {
       failed = err instanceof Error ? err : new Error(String(err));
