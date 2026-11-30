@@ -113,6 +113,12 @@ export async function syncBrowserTimeZone(identity: string): Promise<void> {
     // storage unavailable; fall through to the in-memory flag
   }
   syncedFor = identity;
+  // The caller has already applied the session's zone. When the device agrees
+  // there's nothing to send, and the request would only spend the write limit.
+  if (storedZone !== null && storedZone === browserTimeZone()) {
+    markSynced(identity);
+    return;
+  }
   const generation = ++syncGeneration;
   try {
     const res = await api.post<{ data: { timeZone: string } }>('/api/auth/session/time-zone', {

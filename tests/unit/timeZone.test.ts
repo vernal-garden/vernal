@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import * as api from '../../client/src/lib/api';
 import {
-  US_TIME_ZONES, ZONE_ALIASES as CLIENT_ALIASES, canonicalZone, getTimeZone, optionLabel, resetTimeZoneSync,
-  syncBrowserTimeZone, timeZoneGroups, zoneLabel,
+  US_TIME_ZONES, ZONE_ALIASES as CLIENT_ALIASES, browserTimeZone, canonicalZone, getTimeZone, optionLabel,
+  resetTimeZoneSync, setTimeZone, syncBrowserTimeZone, timeZoneGroups, zoneLabel,
 } from '../../client/src/lib/timeZone';
 import { ZONE_ALIASES as SERVER_ALIASES } from '../../src/lib/season';
 
@@ -83,13 +83,24 @@ describe('time zone labels', () => {
 });
 
 describe('syncBrowserTimeZone', () => {
+  // A session zone no test machine is in, so every sync has something to send.
+  const SESSION_ZONE = 'Pacific/Kiritimati';
+
   beforeEach(() => {
     resetTimeZoneSync();
     vi.restoreAllMocks();
+    setTimeZone(SESSION_ZONE);
+  });
+
+  it('sends nothing when the device is already in the session zone', async () => {
+    const post = vi.spyOn(api, 'post');
+    setTimeZone(browserTimeZone());
+    await syncBrowserTimeZone('guest');
+    expect(post).not.toHaveBeenCalled();
   });
 
   it('sends the zone once per session identity, again after signing in from a guest tab', async () => {
-    const post = vi.spyOn(api, 'post').mockResolvedValue({ data: { timeZone: 'America/Chicago' } });
+    const post = vi.spyOn(api, 'post').mockResolvedValue({ data: { timeZone: SESSION_ZONE } });
     await syncBrowserTimeZone('guest');
     await syncBrowserTimeZone('guest');
     expect(post).toHaveBeenCalledTimes(1);
