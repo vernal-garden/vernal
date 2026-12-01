@@ -6,6 +6,7 @@ import { logger } from '../logger';
 import { migrateGuestData, revokeAccountSessions } from '../sessions';
 import { LOCATION_NOT_SET } from '../constants';
 import { TERMS_VERSION } from '../legal';
+import { isOfficialOperator } from '../serverConfig';
 import { decideSignup, joinedVia } from '../beta';
 import { generateRawToken, hashToken } from '../tokens';
 import { sendPasswordRemovedNotice } from '../accountSecurity';
@@ -291,9 +292,10 @@ async function resolveWithin(client: PoolClient, login: ProviderLogin, opts: Res
     const newAccount = await client.query<{ id: string }>(
       `INSERT INTO accounts (email, display_name, email_verified, zone, zone_location_label, terms_version, terms_accepted_at,
                              beta_participant_at, beta_joined_via)
-       VALUES ($1, $2, true, 'unknown', $3, $4, NOW(), CASE WHEN $5::boolean THEN NOW() END,
-               CASE WHEN $5::boolean THEN $6::text END) RETURNING id`,
-      [email, displayName, LOCATION_NOT_SET, TERMS_VERSION, decision.participant, joinedVia(decision)],
+       VALUES ($1, $2, true, 'unknown', $3, $4::text, CASE WHEN $4::text IS NOT NULL THEN NOW() END,
+               CASE WHEN $5::boolean THEN NOW() END, CASE WHEN $5::boolean THEN $6::text END) RETURNING id`,
+      // vernal.garden's Terms; an independent server records none.
+      [email, displayName, LOCATION_NOT_SET, isOfficialOperator() ? TERMS_VERSION : null, decision.participant, joinedVia(decision)],
     );
     accountId = Number(newAccount.rows[0].id);
     await recordOwnerEvent('account_created', client);

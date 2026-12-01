@@ -4,6 +4,7 @@ import {
   ConfigError,
   getServerConfig,
   isLocalEnv,
+  isOfficialOperator,
   secureCookies,
   loadServerConfig,
   parseSentryDsn,
@@ -17,6 +18,8 @@ afterAll(() => setServerConfigForTests(original));
 
 // development so the SMTP_HOST rule (production-strict otherwise) stays out of the way.
 const base = { STRIPE_SECRET_KEY: 'sk_test_x', NODE_ENV: 'development' };
+// Official, so the independent-only SMTP_FROM rule stays out of the way of tests about other rules.
+const official = { OPERATOR: 'official' };
 // Outside development and test the two public URLs are required.
 const siteUrls = { FRONTEND_URL: 'https://app.example.com', APP_URL: 'https://app.example.com' };
 
@@ -28,6 +31,10 @@ describe('loadServerConfig', () => {
       media: 's3',
       googleSignIn: false,
       weather: false,
+      operator: 'independent',
+      operatorName: null,
+      operatorTermsUrl: null,
+      operatorPrivacyUrl: null,
       sowingReminders: false,
       betaApplicationsCloseAt: new Date('2027-01-01T08:00:00Z'),
       betaEndsAt: new Date('2027-01-30T08:00:00Z'),
@@ -92,7 +99,7 @@ describe('loadServerConfig', () => {
   describe('SMTP_HOST rule', () => {
     const smtpMessage =
       'SMTP_HOST is not set. Set it, set MAIL_MODE=off to run without email, or set NODE_ENV=development to print mail to the console on a local machine.';
-    const noEnv = { STRIPE_SECRET_KEY: 'sk_test_x', ...siteUrls };
+    const noEnv = { STRIPE_SECRET_KEY: 'sk_test_x', ...siteUrls, ...official };
 
     it('is required in production', () => {
       expect(() => loadServerConfig({ ...noEnv, NODE_ENV: 'production' })).toThrow(smtpMessage);
@@ -133,7 +140,7 @@ describe('loadServerConfig', () => {
     });
 
     it('allows production and development', () => {
-      expect(() => loadServerConfig({ ...base, ...siteUrls, NODE_ENV: 'production', SMTP_HOST: 'h' })).not.toThrow();
+      expect(() => loadServerConfig({ ...base, ...siteUrls, ...official, NODE_ENV: 'production', SMTP_HOST: 'h' })).not.toThrow();
       expect(() => loadServerConfig({ ...base, NODE_ENV: 'development' })).not.toThrow();
     });
   });
@@ -164,8 +171,135 @@ describe('loadServerConfig', () => {
   });
 });
 
+describe('OPERATOR', () => {
+  const independentProd = {
+    STRIPE_SECRET_KEY: 'sk_test_x',
+    NODE_ENV: 'production',
+    SMTP_HOST: 'smtp.example.com',
+    ...siteUrls,
+  };
+
+  it('is independent when unset or blank', () => {
+    expect(loadServerConfig(base).operator).toBe('independent');
+    expect(loadServerConfig({ ...base, OPERATOR: ' ' }).operator).toBe('independent');
+    expect(loadServerConfig({ ...base, OPERATOR: 'official' }).operator).toBe('official');
+  });
+
+  it('rejects an unknown value', () => {
+    const run = () => loadServerConfig({ ...base, OPERATOR: 'bogus' });
+    expect(run).toThrow(ConfigError);
+    expect(run).toThrow('OPERATOR must be one of: official, independent (got "bogus").');
+  });
+
+  it('reads the name and links when independent', () => {
+    const c = loadServerConfig({
+      ...base,
+      OPERATOR_NAME: ' Example Garden Club ',
+      OPERATOR_TERMS_URL: 'https://example.com/terms',
+      OPERATOR_PRIVACY_URL: 'http://example.com/privacy',
+    });
+    expect(c).toMatchObject({
+      operatorName: 'Example Garden Club',
+      operatorTermsUrl: 'https://example.com/terms',
+      operatorPrivacyUrl: 'http://example.com/privacy',
+    });
+    expect(loadServerConfig({ ...base, OPERATOR_NAME: 'Example' })).toMatchObject({
+      operatorName: 'Example',
+      operatorTermsUrl: null,
+      operatorPrivacyUrl: null,
+    });
+  });
+
+  it.each(['OPERATOR_TERMS_URL', 'OPERATOR_PRIVACY_URL'])('requires OPERATOR_NAME when %s is set', (key) => {
+    expect(() => loadServerConfig({ ...base, [key]: 'https://example.com/x' })).toThrow(
+      'OPERATOR_NAME is not set. Set it to the name shown with your terms and privacy links, or leave OPERATOR_TERMS_URL and OPERATOR_PRIVACY_URL blank.',
+    );
+  });
+
+  it.each(['OPERATOR_TERMS_URL', 'OPERATOR_PRIVACY_URL'])('rejects a non-http %s without echoing it', (key) => {
+    const run = () => loadServerConfig({ ...base, OPERATOR_NAME: 'Example', [key]: 'ftp://secret-looking-value' });
+    expect(run).toThrow(ConfigError);
+    expect(run).toThrow(`${key} must be an http(s) URL.`);
+    expect(run).toThrow(expect.objectContaining({ message: expect.not.stringContaining('secret-looking-value') }));
+  });
+
+  it('ignores the operator fields when official', () => {
+    const c = loadServerConfig({
+      ...base,
+      OPERATOR: 'official',
+      OPERATOR_NAME: 'Example',
+      OPERATOR_TERMS_URL: 'https://example.com/terms',
+      OPERATOR_PRIVACY_URL: 'https://example.com/privacy',
+    });
+    expect(c).toMatchObject({ operatorName: null, operatorTermsUrl: null, operatorPrivacyUrl: null });
+    expect(() => loadServerConfig({ ...base, OPERATOR: 'official', OPERATOR_TERMS_URL: 'not a url' })).not.toThrow();
+    expect(loadServerConfig({ ...base, OPERATOR: 'official', OPERATOR_TERMS_URL: 'not a url' }).operatorTermsUrl).toBeNull();
+  });
+
+  describe('vernal.garden URLs', () => {
+    const message =
+      "OPERATOR is not official, but this server's URL is on vernal.garden. Set OPERATOR=official in vernal.garden's production config.";
+
+    it.each([
+      ['FRONTEND_URL', 'https://vernal.garden'],
+      ['APP_URL', 'https://app.vernal.garden'],
+      ['FRONTEND_URL', 'https://staging.app.vernal.garden/'],
+    ])('rejects %s=%s without official, in every NODE_ENV', (key, value) => {
+      for (const nodeEnv of ['production', 'development']) {
+        expect(() =>
+          loadServerConfig({ ...independentProd, NODE_ENV: nodeEnv, SMTP_FROM: 'A <a@example.com>', [key]: value }),
+        ).toThrow(message);
+      }
+    });
+
+    it('accepts them when official', () => {
+      expect(() =>
+        loadServerConfig({ ...independentProd, ...official, FRONTEND_URL: 'https://vernal.garden', APP_URL: 'https://app.vernal.garden' }),
+      ).not.toThrow();
+    });
+
+    it('does not mistake look-alike hosts for vernal.garden', () => {
+      expect(() =>
+        loadServerConfig({
+          ...independentProd,
+          SMTP_FROM: 'A <a@example.com>',
+          FRONTEND_URL: 'https://notvernal.garden',
+          APP_URL: 'https://vernal.garden.example.com',
+        }),
+      ).not.toThrow();
+    });
+  });
+
+  describe('SMTP_FROM rule', () => {
+    const message =
+      'SMTP_FROM is not set. Set it to the sender your email goes out as, for example: Your Garden <noreply@example.com>.';
+
+    it('is required in production when independent and mail is smtp', () => {
+      expect(() => loadServerConfig(independentProd)).toThrow(message);
+      expect(() => loadServerConfig({ ...independentProd, SMTP_FROM: '  ' })).toThrow(message);
+      expect(() => loadServerConfig({ ...independentProd, SMTP_FROM: 'Garden <a@example.com>' })).not.toThrow();
+    });
+
+    it('is not required in development', () => {
+      expect(() => loadServerConfig({ ...independentProd, NODE_ENV: 'development' })).not.toThrow();
+    });
+
+    it('is not required when official or with MAIL_MODE=off', () => {
+      expect(() => loadServerConfig({ ...independentProd, ...official })).not.toThrow();
+      expect(() => loadServerConfig({ ...independentProd, MAIL_MODE: 'off' })).not.toThrow();
+    });
+  });
+
+  it('isOfficialOperator reflects the loaded config', () => {
+    loadServerConfig({ ...base, OPERATOR: 'official' });
+    expect(isOfficialOperator()).toBe(true);
+    loadServerConfig(base);
+    expect(isOfficialOperator()).toBe(false);
+  });
+});
+
 describe('public URLs', () => {
-  const prod = { STRIPE_SECRET_KEY: 'sk_test_x', NODE_ENV: 'production', SMTP_HOST: 'smtp.example.com', ...siteUrls };
+  const prod = { STRIPE_SECRET_KEY: 'sk_test_x', NODE_ENV: 'production', SMTP_HOST: 'smtp.example.com', ...siteUrls, ...official };
 
   it.each(['FRONTEND_URL', 'APP_URL'])('requires %s outside development and test', (key) => {
     expect(() => loadServerConfig({ ...prod, [key]: undefined })).toThrow(`${key} is not set`);
@@ -346,6 +480,10 @@ describe('setServerConfigForTests', () => {
       media: 'local',
       googleSignIn: true,
       weather: true,
+      operator: 'official',
+      operatorName: null,
+      operatorTermsUrl: null,
+      operatorPrivacyUrl: null,
       sowingReminders: true,
       betaApplicationsCloseAt: new Date(0),
       betaEndsAt: new Date(0),

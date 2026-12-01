@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as mailer from './mailer';
 import { logger } from './logger';
-import { maskEmail, sendPasswordRemovedNotice } from './accountSecurity';
+import { getServerConfig, setServerConfigForTests } from './serverConfig';
+import { maskEmail, sendPasswordRemovedNotice, PASSWORD_REMOVED_CONTACT_INDEPENDENT } from './accountSecurity';
 
 vi.mock('./mailer', () => ({ sendMail: vi.fn().mockResolvedValue(undefined) }));
 const sendMailMock = vi.mocked(mailer.sendMail);
@@ -48,6 +49,24 @@ describe('sendPasswordRemovedNotice', () => {
         `<p>From now on, sign in with "Continue with Google". If you'd like a password as well, open <a href="https://app.vernal.test/login">https://app.vernal.test/login</a> and choose "Forgot password?" to set one.</p>` +
         `<p>If you didn't sign in with Google just now, someone else may be using your Google account. Change your Google password first, then email <a href="mailto:robert@vernal.garden">robert@vernal.garden</a>.</p>`,
     );
+  });
+
+  it('points to the person who runs the app, with no mailto link, when independent', async () => {
+    const original = getServerConfig();
+    setServerConfigForTests({ ...original, operator: 'independent' });
+    try {
+      await sendPasswordRemovedNotice('owner@example.com');
+    } finally {
+      setServerConfigForTests(original);
+    }
+    const mail = sendMailMock.mock.calls[0][0];
+    const ending = `Change your Google password first, ${PASSWORD_REMOVED_CONTACT_INDEPENDENT}`;
+    expect(PASSWORD_REMOVED_CONTACT_INDEPENDENT).toBe('then tell the person who runs this copy of the app.');
+    expect(mail.text.endsWith(ending)).toBe(true);
+    expect(mail.html.endsWith(`${ending}</p>`)).toBe(true);
+    expect(mail.text).not.toContain('robert@vernal.garden');
+    expect(mail.html).not.toContain('robert@vernal.garden');
+    expect(mail.html).not.toContain('mailto:');
   });
 
   it('logs a failed send instead of throwing', async () => {

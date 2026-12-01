@@ -4,7 +4,7 @@ import { db } from '../lib/db';
 import { requireAdmin } from '../middleware/auth';
 import { adminRoleChangeLimiter } from '../middleware/rateLimiters';
 import { escapeLike, isNumericId, isValidEmail } from '../lib/validation';
-import { invalidateBetaSettings, readBetaSettings } from '../lib/beta';
+import { betaProgramOnly, invalidateBetaSettings, readBetaSettings } from '../lib/beta';
 import { listLifetimeRows } from '../lib/lifetime';
 import { getServerConfig } from '../lib/serverConfig';
 import { csvRow } from '../lib/csv';
@@ -1264,6 +1264,9 @@ router.patch('/feedback/:id', async (req, res) => {
 });
 
 // ── Beta access ──────────────────────────────────────────────────────────────
+
+// Every /beta route below, including /beta/lifetime, 404s on an independent server.
+router.use('/beta', betaProgramOnly);
 
 // Request key → column. Request text never reaches the SQL.
 const BETA_SETTING_COLUMNS: Record<string, string> = {

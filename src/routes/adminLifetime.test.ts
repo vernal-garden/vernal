@@ -450,6 +450,13 @@ describe('lifetimeStateAsk on /api/me', () => {
     expect(await askFor('q-early@example.com')).toBe(false);
   });
 
+  it('is false for a qualifier on an independent server', async () => {
+    await qualifier('q-independent@example.com');
+    // afterEach restores the config.
+    setServerConfigForTests({ ...baseConfig(), lifetimeStateAskFrom: past(), operator: 'independent' });
+    expect(await askFor('q-independent@example.com')).toBe(false);
+  });
+
   it('is true for a qualifier once lifetimeStateAskFrom is in the past, false for others', async () => {
     await qualifier('q-now@example.com');
     const near = await createParticipant('near@example.com');

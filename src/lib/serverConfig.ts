@@ -20,6 +20,12 @@ export interface ServerConfig {
   media: 's3' | 'local';
   googleSignIn: boolean;
   weather: boolean;
+  // Who runs this server. Only vernal.garden's production config sets OPERATOR=official.
+  operator: 'official' | 'independent';
+  // Shown with the terms and privacy links. Always null when official.
+  operatorName: string | null;
+  operatorTermsUrl: string | null;
+  operatorPrivacyUrl: string | null;
   // Nightly sowing reminders (SOWING_REMINDERS_ENABLED). Off unless set to true.
   sowingReminders: boolean;
   // From this instant the private beta page stops taking applications.
@@ -112,6 +118,33 @@ function requireHttpUrl(env: NodeJS.ProcessEnv, key: string): void {
   }
 }
 
+// An optional http(s) URL; unset means null. Names the variable, never echoes the value.
+function optionalHttpUrl(env: NodeJS.ProcessEnv, key: string): string | null {
+  const value = read(env, key);
+  if (value === undefined) return null;
+  let protocol = '';
+  try {
+    protocol = new URL(value).protocol;
+  } catch {
+    // reported below
+  }
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    throw new ConfigError(`${key} must be an http(s) URL.`);
+  }
+  return value;
+}
+
+// True when the URL's host is vernal.garden or one of its subdomains. Unparseable counts as no.
+function isVernalGardenUrl(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  try {
+    const host = new URL(value).hostname;
+    return host === 'vernal.garden' || host.endsWith('.vernal.garden');
+  } catch {
+    return false;
+  }
+}
+
 // https://<public key>@<host>/<project id>, the shape of every Sentry DSN.
 // Also used by the relay to read the dsn in each envelope's header.
 export function parseSentryDsn(value: string): SentryRelayTarget | null {
@@ -142,6 +175,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
   const billing = choice(env, 'BILLING', ['stripe', 'off'] as const, 'stripe');
   const mail = choice(env, 'MAIL_MODE', ['smtp', 'off'] as const, 'smtp');
   const media = choice(env, 'MEDIA_STORAGE', ['s3', 'local'] as const, 's3');
+  const operator = choice(env, 'OPERATOR', ['official', 'independent'] as const, 'independent');
   const sowingReminders = choice(env, 'SOWING_REMINDERS_ENABLED', ['true', 'false'] as const, 'false') === 'true';
 
   if (billing === 'stripe' && !read(env, 'STRIPE_SECRET_KEY')) {
@@ -158,10 +192,40 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     );
   }
 
+  // Your own server's mail must not go out as Vernal; the mailer's fallback sender is for vernal.garden
+  // and local development only.
+  if (operator === 'independent' && mail === 'smtp' && !isLocalEnv(env) && !read(env, 'SMTP_FROM')) {
+    throw new ConfigError(
+      'SMTP_FROM is not set. Set it to the sender your email goes out as, for example: Your Garden <noreply@example.com>.',
+    );
+  }
+
   // Unset NODE_ENV counts as production, as for SMTP_HOST above.
   if (!isLocalEnv(env)) {
     requireHttpUrl(env, 'FRONTEND_URL');
     requireHttpUrl(env, 'APP_URL');
+  }
+
+  // Applies in every NODE_ENV, so a staging copy on a vernal.garden host must say what it is.
+  if (operator !== 'official' && (isVernalGardenUrl(read(env, 'FRONTEND_URL')) || isVernalGardenUrl(read(env, 'APP_URL')))) {
+    throw new ConfigError(
+      "OPERATOR is not official, but this server's URL is on vernal.garden. Set OPERATOR=official in vernal.garden's production config.",
+    );
+  }
+
+  // Ignored, and stored as null, when official.
+  let operatorName: string | null = null;
+  let operatorTermsUrl: string | null = null;
+  let operatorPrivacyUrl: string | null = null;
+  if (operator === 'independent') {
+    operatorName = read(env, 'OPERATOR_NAME') ?? null;
+    operatorTermsUrl = optionalHttpUrl(env, 'OPERATOR_TERMS_URL');
+    operatorPrivacyUrl = optionalHttpUrl(env, 'OPERATOR_PRIVACY_URL');
+    if ((operatorTermsUrl !== null || operatorPrivacyUrl !== null) && operatorName === null) {
+      throw new ConfigError(
+        'OPERATOR_NAME is not set. Set it to the name shown with your terms and privacy links, or leave OPERATOR_TERMS_URL and OPERATOR_PRIVACY_URL blank.',
+      );
+    }
   }
 
   if (media === 'local') {
@@ -221,6 +285,10 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     media,
     googleSignIn: Boolean(googleId && googleSecret),
     weather: Boolean(read(env, 'VISUAL_CROSSING_API_KEY')),
+    operator,
+    operatorName,
+    operatorTermsUrl,
+    operatorPrivacyUrl,
     sowingReminders,
     betaApplicationsCloseAt: closeAt,
     betaEndsAt: endsAt,
@@ -241,6 +309,11 @@ export function getServerConfig(): ServerConfig {
 // mailer, which several test suites replace wholesale.
 export function isMailEnabled(): boolean {
   return getServerConfig().mail === 'smtp';
+}
+
+// True only on vernal.garden's own server (OPERATOR=official).
+export function isOfficialOperator(): boolean {
+  return getServerConfig().operator === 'official';
 }
 
 export function setServerConfigForTests(c: ServerConfig): void {

@@ -22,6 +22,7 @@ import { cancelAndRefundUnused, forgetCustomerContact, liveSubscriptionIds } fro
 import { hashToken } from '../tokens';
 import { logger } from '../logger';
 import * as mailer from '../mailer';
+import { getServerConfig, setServerConfigForTests } from '../serverConfig';
 
 vi.mock('../mailer', () => ({ sendMail: vi.fn().mockResolvedValue(undefined) }));
 const sendMailMock = vi.mocked(mailer.sendMail);
@@ -211,6 +212,22 @@ describe('resolveOAuthAccount', () => {
     );
     expect(rows[0].terms_version).toBe(TERMS_VERSION);
     expect(rows[0].recent).toBe(true);
+  });
+
+  it('records no Terms on a new account on an independent server', async () => {
+    const original = getServerConfig();
+    setServerConfigForTests({ ...original, operator: 'independent' });
+    let accountId: number;
+    try {
+      accountId = (await resolveOAuthAccount(googleUser('g-7', 'independent@example.com'))).accountId;
+    } finally {
+      setServerConfigForTests(original);
+    }
+    const { rows } = await pool.query(
+      'SELECT terms_version, terms_accepted_at FROM accounts WHERE id = $1',
+      [accountId],
+    );
+    expect(rows[0]).toEqual({ terms_version: null, terms_accepted_at: null });
   });
 
   it('a plain link keeps the Terms acceptance and records no claim', async () => {

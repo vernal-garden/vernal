@@ -396,6 +396,15 @@ describe('active weeks through the app', () => {
     expect(await allWeeks()).toHaveLength(0);
   });
 
+  it("records nothing for a participant's writes on an independent server", async () => {
+    await createUser('p@example.com', true);
+    const agent = await loginAgent('p@example.com');
+    // afterEach restores the original config.
+    setServerConfigForTests({ ...getServerConfig(), operator: 'independent' });
+    await createGarden(agent);
+    expect(await allWeeks()).toHaveLength(0);
+  });
+
   it('puts Sunday night and Monday morning Pacific in their own weeks', async () => {
     const accountId = await createUser('p@example.com', true);
     const agent = await loginAgent('p@example.com');

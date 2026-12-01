@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import bcrypt from 'bcrypt';
 import { Pool } from 'pg';
@@ -9,6 +9,7 @@ import { hashToken } from '../lib/tokens';
 import { invalidateBetaSettings } from '../lib/beta';
 import { cancelAndRefundUnused, liveSubscriptionIds } from '../lib/billing';
 import { logger } from '../lib/logger';
+import { getServerConfig, setServerConfigForTests } from '../lib/serverConfig';
 
 // Stripe is never called: the displacement refund helper is a stand-in.
 vi.mock('../lib/billing', async (importOriginal) => ({
@@ -183,6 +184,30 @@ describe('Terms gate after a claim', () => {
     const agent = request.agent(app);
     await agent.post('/api/auth/guest');
     expect((await agent.post('/api/me/terms').send({ accept: true, version: TERMS_VERSION })).status).toBe(401);
+  });
+});
+
+describe('Terms on an independent server', () => {
+  const original = getServerConfig();
+  beforeEach(() => setServerConfigForTests({ ...original, operator: 'independent' }));
+  afterEach(() => setServerConfigForTests(original));
+
+  it('does not hold a claimed account, and the session reports no Terms version', async () => {
+    await createUser({ claimed: true });
+    const agent = await loginAgent();
+    expect((await agent.get('/api/gardens')).status).toBe(200);
+    const session = await agent.get('/api/auth/session');
+    expect(session.body.data.account.termsRequired).toBe(false);
+    expect(session.body.data.account.termsVersion).toBeNull();
+  });
+
+  it('POST /api/me/terms is 404 and records nothing', async () => {
+    await createUser({ claimed: true });
+    const agent = await loginAgent();
+    const res = await agent.post('/api/me/terms').send({ accept: true, version: TERMS_VERSION });
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: 'Not found' });
+    expect((await termsRow()).terms_version).toBeNull();
   });
 });
 

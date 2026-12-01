@@ -16,6 +16,7 @@ vi.mock('../lib/r2Cleanup', async (importOriginal) => ({
 import { drainSoon } from '../lib/r2Cleanup';
 import app from '../index';
 import { CAMBIUM_CONSENT_VERSION } from '../lib/legal';
+import { getServerConfig, setServerConfigForTests } from '../lib/serverConfig';
 
 const url = process.env.TEST_DATABASE_URL;
 if (!url) throw new Error('TEST_DATABASE_URL must be set to run tests');
@@ -659,6 +660,28 @@ describe('POST /api/seeds/:id/contribute', () => {
     const res = await agent1.post(`/api/seeds/${sid}/contribute`).send({ consentVersion: CAMBIUM_CONSENT_VERSION });
     expect(res.status).toBe(200);
     expect(res.body.contributionStatus).toBe('pending');
+  });
+
+  it('404s on an independent server, for the owner and with no session, and changes nothing', async () => {
+    const r = await agent1.post('/api/seeds').send({ commonName: 'Independent Seed', plantFamily: 'Fam' });
+    const original = getServerConfig();
+    setServerConfigForTests({ ...original, operator: 'independent' });
+    try {
+      const body = { consentVersion: CAMBIUM_CONSENT_VERSION };
+      for (const res of [
+        await agent1.post(`/api/seeds/${r.body.id}/contribute`).send(body),
+        await request(app).post(`/api/seeds/${r.body.id}/contribute`).send(body),
+      ]) {
+        expect(res.status).toBe(404);
+        expect(res.body).toEqual({ error: 'Not found' });
+      }
+      const { rows } = await pool.query('SELECT contribution_status FROM seeds WHERE id = $1', [r.body.id]);
+      expect(rows[0].contribution_status).not.toBe('pending');
+      const items = await pool.query('SELECT 1 FROM moderation_items WHERE seed_id = $1', [r.body.id]);
+      expect(items.rowCount).toBe(0);
+    } finally {
+      setServerConfigForTests(original);
+    }
   });
 });
 

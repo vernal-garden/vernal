@@ -10,8 +10,14 @@ import seedPhotosRouter from './seedPhotos';
 import { queueR2Deletions, drainSoon } from '../lib/r2Cleanup';
 import { seedPhotoFolder } from '../lib/storage/keys';
 import { CAMBIUM_CONSENT_VERSION } from '../lib/legal';
+import { isOfficialOperator } from '../lib/serverConfig';
 
 const router = Router();
+// Contributing to Cambium exists only on the official server; 404 before the auth check.
+router.post('/:id/contribute', (_req, res, next) => {
+  if (!isOfficialOperator()) return res.status(404).json({ error: 'Not found' });
+  next();
+});
 router.use(requireAuth);
 router.use('/:id/photos', seedPhotosRouter);
 

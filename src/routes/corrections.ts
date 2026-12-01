@@ -6,8 +6,14 @@ import { isNumericId } from '../lib/validation';
 import { LIMITS } from '../lib/limits';
 import { CAMBIUM_CONSENT_VERSION } from '../lib/legal';
 import { writeLimiter } from '../middleware/rateLimiters';
+import { isOfficialOperator } from '../lib/serverConfig';
 
 const router = Router();
+// Cambium corrections exist only on the official server; 404 before the auth check.
+router.post('/', (_req, res, next) => {
+  if (!isOfficialOperator()) return res.status(404).json({ error: 'Not found' });
+  next();
+});
 router.use(requireAuth);
 
 // POST /api/corrections

@@ -4,6 +4,7 @@ import bcrypt from 'bcrypt';
 import { Pool } from 'pg';
 import app from '../index';
 import { CAMBIUM_CONSENT_VERSION } from '../lib/legal';
+import { getServerConfig, setServerConfigForTests } from '../lib/serverConfig';
 
 const url = process.env.TEST_DATABASE_URL;
 if (!url) throw new Error('TEST_DATABASE_URL must be set to run tests');
@@ -167,5 +168,27 @@ describe('POST /api/corrections — consent', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].consent_version).toBe(CAMBIUM_CONSENT_VERSION);
     expect(rows[0].consent_at).not.toBeNull();
+  });
+});
+
+describe('POST /api/corrections — independent server', () => {
+  it('404s for an account and with no session, and stores nothing', async () => {
+    const seedId = await cambiumSeed('Independent Seed');
+    const original = getServerConfig();
+    setServerConfigForTests({ ...original, operator: 'independent' });
+    try {
+      const body = { cambiumSeedId: seedId, correctionText: 'fix', consentVersion: CAMBIUM_CONSENT_VERSION };
+      for (const res of [
+        await agent.post('/api/corrections').send(body),
+        await request(app).post('/api/corrections').send(body),
+      ]) {
+        expect(res.status).toBe(404);
+        expect(res.body).toEqual({ error: 'Not found' });
+      }
+      const { rowCount } = await pool.query('SELECT 1 FROM moderation_items WHERE cambium_seed_id = $1', [seedId]);
+      expect(rowCount).toBe(0);
+    } finally {
+      setServerConfigForTests(original);
+    }
   });
 });

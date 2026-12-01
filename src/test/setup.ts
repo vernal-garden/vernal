@@ -22,6 +22,10 @@ process.env.ALERT_INSTANT_SIGNUPS = '';
 // The test config must not depend on the developer's .env; weather-off behavior is tested through setServerConfigForTests.
 process.env.VISUAL_CROSSING_API_KEY ||= 'test-key';
 
+// The suites test vernal.garden's behavior; independent behavior is tested through setServerConfigForTests.
+// Assigned, not ||=, so a developer's .env can't change it.
+process.env.OPERATOR = 'official';
+
 // Suites that never import index.ts (unit tests of libs) still need a config.
 loadServerConfig();
 

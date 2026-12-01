@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { db } from '../lib/db';
 import { logger } from '../lib/logger';
-import { getServerConfig } from '../lib/serverConfig';
+import { getServerConfig, isOfficialOperator } from '../lib/serverConfig';
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -83,6 +83,8 @@ async function recordWeek(accountId: number, at: Date): Promise<void> {
 // the lifetime-tier count. Runs after the response is sent and never fails or
 // delays the request. betaParticipant comes from findSession on every request.
 export function trackBetaActivity(req: Request, res: Response, next: NextFunction): void {
+  // The private beta exists only on the official server.
+  if (!isOfficialOperator()) return next();
   const account = req.session?.account;
   if (!WRITE_METHODS.has(req.method) || account?.betaParticipant !== true) return next();
 
