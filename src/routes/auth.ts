@@ -30,7 +30,7 @@ import type { OAuthUser } from '../lib/oauth/providers/google';
 import { requireAuth, requireSession } from '../middleware/auth';
 import { canonicalTimeZone } from '../lib/season';
 import { requireMail } from '../middleware/requireMail';
-import { isMailEnabled, secureCookies } from '../lib/serverConfig';
+import { isMailEnabled, isOfficialOperator, secureCookies } from '../lib/serverConfig';
 import {
   loginLimiters,
   registerLimiter,
@@ -202,7 +202,8 @@ authRouter.get('/session', async (req: Request, res: Response): Promise<void> =>
         betaTermsRequired: account!.betaTermsPending,
         termsRequired: account!.termsPending,
         // The version POST /api/me/terms expects, so a stale screen can't accept newer Terms.
-        termsVersion: TERMS_VERSION,
+        // Null on an independent server, which has no Terms screen.
+        termsVersion: isOfficialOperator() ? TERMS_VERSION : null,
       },
       pendingGuestData,
       timeZone: req.session.timeZone,
@@ -358,7 +359,7 @@ authRouter.post('/register', registerLimiter, async (req: Request, res: Response
     const { rows } = await client.query<{ id: number }>(
       `INSERT INTO accounts (email, password_hash, zone, zone_location_label, terms_version, terms_accepted_at,
                              beta_participant_at, beta_joined_via, beta_terms_version, beta_terms_accepted_at)
-       VALUES ($1, $2, 'unknown', $3, $4, NOW(),
+       VALUES ($1, $2, 'unknown', $3, $4::text, CASE WHEN $4::text IS NOT NULL THEN NOW() END,
                CASE WHEN $5::boolean THEN NOW() END,
                CASE WHEN $5::boolean THEN $8::text END,
                CASE WHEN $6::boolean THEN $7::text END,
@@ -368,7 +369,8 @@ authRouter.post('/register', registerLimiter, async (req: Request, res: Response
         email.toLowerCase(),
         passwordHash,
         LOCATION_NOT_SET,
-        TERMS_VERSION,
+        // vernal.garden's Terms; an independent server records none.
+        isOfficialOperator() ? TERMS_VERSION : null,
         participant,
         acceptedBeta,
         BETA_TERMS_VERSION,

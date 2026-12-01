@@ -1,6 +1,8 @@
+import type { Request, Response, NextFunction } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import { db } from './db';
 import { BETA_TERMS_VERSION } from './legal';
+import { isOfficialOperator } from './serverConfig';
 
 export interface BetaSettings {
   gateOn: boolean;
@@ -34,9 +36,11 @@ const SETTINGS_SQL =
   'SELECT gate_on, guest_mode_on, supporter_access_on, gate_first_on_at FROM beta_settings WHERE id = 1';
 
 // Uncached read of the settings row, on a Pool or a transaction's client.
+// The private beta exists only on the official server, so the gate is off elsewhere.
 export async function readBetaSettings(runner: Pool | PoolClient): Promise<BetaSettings> {
   const { rows } = await runner.query<SettingsRow>(SETTINGS_SQL);
-  return toSettings(rows[0]);
+  const settings = toSettings(rows[0]);
+  return isOfficialOperator() ? settings : { ...settings, gateOn: false };
 }
 
 // One pm2 instance, so an in-process cache is valid. Admin changes call
@@ -54,9 +58,18 @@ export function invalidateBetaSettings(): void {
   cached = null;
 }
 
+// Admin beta and lifetime endpoints: 404 on a server that has no private beta.
+export function betaProgramOnly(_req: Request, res: Response, next: NextFunction): void {
+  if (!isOfficialOperator()) {
+    res.status(404).json({ error: 'Not found' });
+    return;
+  }
+  next();
+}
+
 // Supporter access for a participant, while the switch is on.
 export function betaAccessApplies(participantAt: Date | string | null, s: BetaSettings): boolean {
-  return participantAt !== null && s.supporterAccessOn;
+  return isOfficialOperator() && participantAt !== null && s.supporterAccessOn;
 }
 
 // A participant who has not accepted the current beta terms version.
@@ -64,7 +77,7 @@ export function betaTermsPending(
   participantAt: Date | string | null,
   acceptedVersion: string | null,
 ): boolean {
-  return participantAt !== null && acceptedVersion !== BETA_TERMS_VERSION;
+  return isOfficialOperator() && participantAt !== null && acceptedVersion !== BETA_TERMS_VERSION;
 }
 
 // Where a participant can live for the lifetime tier: the 50 states, DC, and
@@ -109,6 +122,8 @@ export async function decideSignup(
   email: string,
   guestSessionId: string | null,
 ): Promise<SignupDecision> {
+  // No beta participants on a server without the private beta, invited or not.
+  if (!isOfficialOperator()) return { allowed: true, participant: false };
   const s = await readBetaSettings(client);
 
   const { rowCount } = await client.query('SELECT 1 FROM beta_invites WHERE email = $1', [email]);

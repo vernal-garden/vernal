@@ -1,6 +1,6 @@
 import { db } from './db';
 import { isUsStateCode } from './beta';
-import { getServerConfig } from './serverConfig';
+import { getServerConfig, isOfficialOperator } from './serverConfig';
 
 export interface LifetimeRow {
   accountId: number;
@@ -93,6 +93,7 @@ export async function lifetimeStateAsk(
   participantAt: Date | null,
   now: Date = new Date(),
 ): Promise<boolean> {
+  if (!isOfficialOperator()) return false;
   if (participantAt === null) return false;
   const { lifetimeStateAskFrom, lifetimeGrantAppliedAt, betaEndsAt } = getServerConfig();
   if (now < lifetimeStateAskFrom) return false;

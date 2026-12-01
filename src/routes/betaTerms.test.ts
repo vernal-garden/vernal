@@ -6,6 +6,7 @@ import app from '../index';
 import { BETA_TERMS_VERSION } from '../lib/legal';
 import { BETA_TERMS_ERROR } from '../middleware/betaTerms';
 import { PENDING_DELETION_ERROR } from '../middleware/pendingDeletion';
+import { getServerConfig, setServerConfigForTests } from '../lib/serverConfig';
 
 // The job runs in the background and would outlive the test's account.
 vi.mock('../lib/exportWorker', async (importOriginal) => ({
@@ -134,6 +135,21 @@ describe('beta terms gate through the app', () => {
     const agent = await loginAgent();
     expect((await agent.get('/api/gardens')).status).toBe(200);
     expect((await agent.get('/api/me')).status).toBe(200);
+  });
+
+  it('never refuses a pending participant on an independent server', async () => {
+    await createUser();
+    const agent = await loginAgent();
+    const original = getServerConfig();
+    setServerConfigForTests({ ...original, operator: 'independent' });
+    try {
+      expect((await agent.get('/api/gardens')).status).toBe(200);
+      expect((await agent.get('/api/me')).status).toBe(200);
+      const session = await agent.get('/api/auth/session');
+      expect(session.body.data.account.betaTermsRequired).toBe(false);
+    } finally {
+      setServerConfigForTests(original);
+    }
   });
 
   it('never refuses a participant who accepted the current version', async () => {

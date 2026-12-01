@@ -63,6 +63,7 @@ export async function sendMail(opts: MailOptions): Promise<void> {
 
   transport ??= createTransport();
   const info = await transport.sendMail({
+    // The fallback is for vernal.garden and local development; loadServerConfig requires SMTP_FROM elsewhere.
     from: process.env.SMTP_FROM ?? 'Vernal <noreply@vernal.garden>',
     ...opts,
   });

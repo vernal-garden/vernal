@@ -32,7 +32,7 @@ afterAll(async () => {
 describe('GET /api/config', () => {
   it('reports the loaded switches without auth', async () => {
     setServerConfigForTests({
-      billing: 'stripe', mail: 'smtp', media: 's3', googleSignIn: true, weather: true, sowingReminders: false, betaApplicationsCloseAt: new Date('2100-01-01T00:00:00Z'), betaEndsAt: new Date('2100-02-01T00:00:00Z'), betaRecordsRetentionDays: null, lifetimeStateAskFrom: new Date(0), lifetimeGrantAppliedAt: null,
+      billing: 'stripe', mail: 'smtp', media: 's3', googleSignIn: true, weather: true, operator: 'official', operatorName: null, operatorTermsUrl: null, operatorPrivacyUrl: null, sowingReminders: false, betaApplicationsCloseAt: new Date('2100-01-01T00:00:00Z'), betaEndsAt: new Date('2100-02-01T00:00:00Z'), betaRecordsRetentionDays: null, lifetimeStateAskFrom: new Date(0), lifetimeGrantAppliedAt: null,
     });
     const res = await request(app).get('/api/config');
     expect(res.status).toBe(200);
@@ -42,6 +42,8 @@ describe('GET /api/config', () => {
       mail: true,
       googleSignIn: true,
       weather: true,
+      official: true,
+      operator: { name: null, termsUrl: null, privacyUrl: null },
       betaGate: false,
       guestMode: true,
       privateBetaVersion: 'applications_open',
@@ -50,7 +52,7 @@ describe('GET /api/config', () => {
 
   it('reports everything off', async () => {
     setServerConfigForTests({
-      billing: 'off', mail: 'off', media: 'local', googleSignIn: false, weather: false, sowingReminders: false, betaApplicationsCloseAt: CLOSE_AT, betaEndsAt: new Date('2100-02-01T00:00:00Z'), betaRecordsRetentionDays: null, lifetimeStateAskFrom: new Date(0), lifetimeGrantAppliedAt: null,
+      billing: 'off', mail: 'off', media: 'local', googleSignIn: false, weather: false, operator: 'official', operatorName: null, operatorTermsUrl: null, operatorPrivacyUrl: null, sowingReminders: false, betaApplicationsCloseAt: CLOSE_AT, betaEndsAt: new Date('2100-02-01T00:00:00Z'), betaRecordsRetentionDays: null, lifetimeStateAskFrom: new Date(0), lifetimeGrantAppliedAt: null,
     });
     const res = await request(app).get('/api/config');
     expect(res.status).toBe(200);
@@ -62,6 +64,24 @@ describe('GET /api/config', () => {
     invalidateBetaSettings();
     const res = await request(app).get('/api/config');
     expect(res.body).toMatchObject({ betaGate: true, guestMode: false });
+  });
+
+  it('reports the operator fields and no beta gate when independent, even with the gate stored on', async () => {
+    await pool.query('UPDATE beta_settings SET gate_on = true WHERE id = 1');
+    invalidateBetaSettings();
+    setServerConfigForTests({
+      ...original,
+      operator: 'independent',
+      operatorName: 'Example Garden Club',
+      operatorTermsUrl: 'https://example.com/terms',
+      operatorPrivacyUrl: 'https://example.com/privacy',
+    });
+    const res = await request(app).get('/api/config');
+    expect(res.body).toMatchObject({
+      official: false,
+      operator: { name: 'Example Garden Club', termsUrl: 'https://example.com/terms', privacyUrl: 'https://example.com/privacy' },
+      betaGate: false,
+    });
   });
 
   it('sends a failed settings read to the error handler', async () => {

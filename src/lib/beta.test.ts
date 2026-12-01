@@ -9,6 +9,7 @@ import {
 } from './beta';
 import { BETA_TERMS_VERSION } from './legal';
 import { db } from './db';
+import { getServerConfig, setServerConfigForTests } from './serverConfig';
 
 const url = process.env.TEST_DATABASE_URL;
 if (!url) throw new Error('TEST_DATABASE_URL must be set to run tests');
@@ -122,6 +123,37 @@ describe('getBetaSettings failure and races', () => {
     release();
     expect((await inFlight).gateOn).toBe(false);
     expect((await getBetaSettings()).gateOn).toBe(true);
+  });
+});
+
+describe('on an independent server', () => {
+  const original = getServerConfig();
+  beforeEach(() => {
+    setServerConfigForTests({ ...original, operator: 'independent' });
+    invalidateBetaSettings();
+  });
+  afterEach(() => {
+    setServerConfigForTests(original);
+    invalidateBetaSettings();
+  });
+
+  it('getBetaSettings reports the gate off while it is stored on, other settings as stored', async () => {
+    await setGate(true, switchOn);
+    await pool.query('UPDATE beta_settings SET guest_mode_on = false WHERE id = 1');
+    invalidateBetaSettings();
+    const s = await getBetaSettings();
+    expect(s).toEqual({ gateOn: false, guestModeOn: false, supporterAccessOn: true, gateFirstOnAt: switchOn });
+  });
+  it('betaAccessApplies and betaTermsPending are false for a participant', () => {
+    const on = { gateOn: false, guestModeOn: true, supporterAccessOn: true, gateFirstOnAt: null };
+    expect(betaAccessApplies(new Date(), on)).toBe(false);
+    expect(betaTermsPending(new Date(), null)).toBe(false);
+  });
+  it('decideSignup with the gate on: an uninvited email gets in, an invited one is not a participant', async () => {
+    await setGate(true, switchOn);
+    await invite('invited@example.com');
+    expect(await decide('stranger@example.com', null)).toEqual({ allowed: true, participant: false });
+    expect(await decide('invited@example.com', null)).toEqual({ allowed: true, participant: false });
   });
 });
 

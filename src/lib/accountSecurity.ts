@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg';
 import { sendMail } from './mailer';
 import { logger } from './logger';
 import { generateRawToken, hashToken } from './tokens';
+import { isOfficialOperator } from './serverConfig';
 
 // Password-reset tokens and the security emails sent around account changes.
 // Notices never throw: the change they report has already happened, so a
@@ -9,6 +10,9 @@ import { generateRawToken, hashToken } from './tokens';
 
 const appUrl = () => process.env.APP_URL ?? 'http://localhost:3000';
 const frontendUrl = () => process.env.FRONTEND_URL ?? 'http://localhost:5173';
+
+// Working text, for the Vernal MD. Ends the password-removed notice on a server that is not vernal.garden's.
+export const PASSWORD_REMOVED_CONTACT_INDEPENDENT = 'then tell the person who runs this copy of the app.';
 
 // One live reset token per account: issuing one deletes earlier unused links.
 // Returns the raw token to email; only its hash is stored.
@@ -90,14 +94,17 @@ export async function sendPasswordRemovedNotice(to: string): Promise<void> {
   const why =
     'This makes sure only the person who controls this email address can get into your account. Your gardens, seeds and records are all still there.';
   const ifNot =
-    "If you didn't sign in with Google just now, someone else may be using your Google account. Change your Google password first, then email";
+    "If you didn't sign in with Google just now, someone else may be using your Google account. Change your Google password first, ";
   const support = 'robert@vernal.garden';
+  const official = isOfficialOperator();
+  const lastText = official ? `${ifNot}then email ${support}.` : `${ifNot}${PASSWORD_REMOVED_CONTACT_INDEPENDENT}`;
+  const lastHtml = official ? `${ifNot}then email <a href="mailto:${support}">${support}</a>.` : lastText;
   try {
     await sendMail({
       to,
       subject: 'Your Vernal password was removed',
-      text: `${removed}\n\n${why}\n\nFrom now on, sign in with "Continue with Google". If you'd like a password as well, open ${loginUrl} and choose "Forgot password?" to set one.\n\n${ifNot} ${support}.`,
-      html: `<p>${removed}</p><p>${why}</p><p>From now on, sign in with "Continue with Google". If you'd like a password as well, open <a href="${loginUrl}">${loginUrl}</a> and choose "Forgot password?" to set one.</p><p>${ifNot} <a href="mailto:${support}">${support}</a>.</p>`,
+      text: `${removed}\n\n${why}\n\nFrom now on, sign in with "Continue with Google". If you'd like a password as well, open ${loginUrl} and choose "Forgot password?" to set one.\n\n${lastText}`,
+      html: `<p>${removed}</p><p>${why}</p><p>From now on, sign in with "Continue with Google". If you'd like a password as well, open <a href="${loginUrl}">${loginUrl}</a> and choose "Forgot password?" to set one.</p><p>${lastHtml}</p>`,
     });
   } catch (err) {
     logger.error('Password-removed notice failed to send', err);

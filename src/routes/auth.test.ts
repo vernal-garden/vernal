@@ -5,6 +5,7 @@ import bcrypt from 'bcrypt';
 import app from '../index';
 import { logger } from '../lib/logger';
 import { TERMS_VERSION } from '../lib/legal';
+import { getServerConfig, setServerConfigForTests } from '../lib/serverConfig';
 
 const pool = new Pool({
   connectionString: process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL,
@@ -113,6 +114,24 @@ describe('POST /api/auth/register', () => {
     );
     expect(rows[0].terms_version).toBe(TERMS_VERSION);
     expect(rows[0].recent).toBe(true);
+  });
+
+  it('records no Terms on an independent server', async () => {
+    const original = getServerConfig();
+    setServerConfigForTests({ ...original, operator: 'independent' });
+    try {
+      const res = await request(app)
+        .post('/api/auth/register')
+        .send({ email: 'register-independent@example.com', password: 'Password123!' });
+      expect(res.status).toBe(201);
+    } finally {
+      setServerConfigForTests(original);
+    }
+    const { rows } = await pool.query(
+      'SELECT terms_version, terms_accepted_at FROM accounts WHERE email = $1',
+      ['register-independent@example.com'],
+    );
+    expect(rows[0]).toEqual({ terms_version: null, terms_accepted_at: null });
   });
 
   it('returns 409 for a duplicate email', async () => {

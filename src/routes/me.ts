@@ -22,6 +22,7 @@ import { storage, isStorageConfigError } from '../lib/storage';
 import { invalidateMetrics } from '../lib/metricsCache';
 import { queueSessionGardens, drainSoon } from '../lib/r2Cleanup';
 import { recordOwnerEvent } from '../lib/ownerAlerts';
+import { isOfficialOperator } from '../lib/serverConfig';
 
 const router = Router();
 router.use(requireAuth);
@@ -759,6 +760,8 @@ router.post('/cancel-deletion', writeLimiter, async (req, res) => {
 // The body names the version shown (from GET /api/auth/session), so a screen
 // left open across a Terms change can't accept text it never showed.
 router.post('/terms', writeLimiter, async (req, res) => {
+  // Accepting vernal.garden's Terms applies only on the official server.
+  if (!isOfficialOperator()) return res.status(404).json({ error: 'Not found' });
   if (req.body?.accept !== true) {
     return res.status(400).json({ error: 'Accept the Terms to continue.', code: 'terms_required' });
   }

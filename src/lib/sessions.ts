@@ -5,7 +5,7 @@ import type { SessionData, SessionAccount } from '../types';
 import { hashToken } from './tokens';
 import { effectiveTier } from './tier';
 import { getBetaSettings, betaAccessApplies, betaTermsPending } from './beta';
-import { secureCookies } from './serverConfig';
+import { isOfficialOperator, secureCookies } from './serverConfig';
 
 const SESSION_DAYS = parseInt(process.env.SESSION_DAYS ?? '7', 10);
 const GUEST_SESSION_DAYS = parseInt(process.env.GUEST_SESSION_DAYS ?? '30', 10);
@@ -287,7 +287,8 @@ export async function findSession(signedToken: string): Promise<SessionData | nu
         betaParticipant: row.beta_participant_at !== null,
         betaTermsPending: betaTermsPending(row.beta_participant_at, row.beta_terms_version),
         // Only a claimed account is held; NULL Terms alone (older or Google-linked accounts) is not.
-        termsPending: row.terms_pending === true,
+        // The Terms screen exists only on the official server.
+        termsPending: isOfficialOperator() && row.terms_pending === true,
       }
     : null;
 

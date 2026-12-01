@@ -5,6 +5,7 @@ import { Pool } from 'pg';
 import app from '../index';
 import { invalidateBetaSettings } from '../lib/beta';
 import { BETA_TERMS_VERSION } from '../lib/legal';
+import { getServerConfig, setServerConfigForTests } from '../lib/serverConfig';
 
 const url = process.env.TEST_DATABASE_URL;
 if (!url) throw new Error('TEST_DATABASE_URL must be set to run tests');
@@ -111,6 +112,43 @@ describe('admin beta routes require an admin', () => {
     const invites = await pool.query('SELECT 1 FROM beta_invites');
     expect(settings.rows[0].gate_on).toBe(false);
     expect(invites.rowCount).toBe(0);
+  });
+});
+
+describe('admin beta routes on an independent server', () => {
+  const routes: Array<[string, string, object?]> = [
+    ['get', '/api/admin/beta'],
+    ['patch', '/api/admin/beta/settings', { gateOn: true }],
+    ['get', '/api/admin/beta/invites'],
+    ['post', '/api/admin/beta/invites', { emails: 'a@example.com' }],
+    ['delete', '/api/admin/beta/invites/1'],
+    ['post', '/api/admin/beta/invites/cleanup'],
+    ['post', '/api/admin/beta/survey-credits', { accountId: 1, survey: 1 }],
+    ['post', '/api/admin/beta/survey-credits/bulk', { emails: 'a@example.com', survey: 1 }],
+    ['delete', '/api/admin/beta/survey-credits/1/1'],
+    ['get', '/api/admin/beta/lifetime'],
+  ];
+
+  it('404s every route for an admin, changes nothing, and still 403s a non-admin', async () => {
+    const original = getServerConfig();
+    setServerConfigForTests({ ...original, operator: 'independent' });
+    try {
+      for (const [method, path, body] of routes) {
+        const res = await (adminAgent as unknown as Record<string, (p: string) => request.Test>)[method](path)
+          .send(body);
+        expect(res.status, `${method} ${path}`).toBe(404);
+        expect(res.body).toEqual({ error: 'Not found' });
+      }
+      const refused = await userAgent.get('/api/admin/beta');
+      expect(refused.status).toBe(403);
+      const settings = await pool.query('SELECT gate_on FROM beta_settings');
+      const invites = await pool.query('SELECT 1 FROM beta_invites');
+      expect(settings.rows[0].gate_on).toBe(false);
+      expect(invites.rowCount).toBe(0);
+    } finally {
+      setServerConfigForTests(original);
+      invalidateBetaSettings();
+    }
   });
 });
 
