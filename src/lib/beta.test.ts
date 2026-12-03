@@ -137,12 +137,12 @@ describe('on an independent server', () => {
     invalidateBetaSettings();
   });
 
-  it('getBetaSettings reports the gate off while it is stored on, other settings as stored', async () => {
+  it('getBetaSettings reports the gate off and guest mode on while stored otherwise, other settings as stored', async () => {
     await setGate(true, switchOn);
     await pool.query('UPDATE beta_settings SET guest_mode_on = false WHERE id = 1');
     invalidateBetaSettings();
     const s = await getBetaSettings();
-    expect(s).toEqual({ gateOn: false, guestModeOn: false, supporterAccessOn: true, gateFirstOnAt: switchOn });
+    expect(s).toEqual({ gateOn: false, guestModeOn: true, supporterAccessOn: true, gateFirstOnAt: switchOn });
   });
   it('betaAccessApplies and betaTermsPending are false for a participant', () => {
     const on = { gateOn: false, guestModeOn: true, supporterAccessOn: true, gateFirstOnAt: null };

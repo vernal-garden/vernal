@@ -2,6 +2,9 @@
 // Bump TERMS_VERSION in src/lib/legal.ts only when the Terms text changes:
 // it dates everyone's acceptance.
 export const OPERATOR_NAME = 'Robert P. Horton, Jr.';
+export const COPYRIGHT_NOTICE = 'Copyright (C) 2026 Robert P. Horton, Jr. and Vernal contributors';
+export const NO_WARRANTY_NOTICE =
+  'Vernal comes with no warranty, to the extent the law allows. You may share and change it under the GNU Affero General Public License, version 3.';
 export const CONTACT_EMAIL = 'privacy@vernal.garden';
 export const GOVERNING_STATE = 'Washington State';
 export const LEGAL_UPDATED = '2026-11-08';

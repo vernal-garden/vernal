@@ -2,6 +2,9 @@ import { ReactNode, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { googleSignInHref } from '../lib/googleSignIn';
 import { useConfig } from '../context/ConfigContext';
+import { hasOperatorLinks } from '../lib/operatorLegal';
+import { SIGNUP_OPERATOR, SIGNUP_OPERATOR_GOOGLE } from '../lib/selfHostCopy';
+import OperatorLegalText from './OperatorLegalText';
 
 const GoogleG = () => (
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
@@ -31,7 +34,7 @@ export default function AuthFormLayout({
   children,
 }: Props) {
   const googleHref = googleSignInHref(returnTo);
-  const { googleSignIn } = useConfig();
+  const { googleSignIn, official, operator } = useConfig();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -94,21 +97,35 @@ export default function AuthFormLayout({
               </a>
             )}
 
-            <p
-              data-testid="auth-legal-notice"
-              style={{
-                margin: googleSignIn ? '0.75rem 0 0' : '0.75rem 0 1.25rem',
-                fontSize: '0.75rem',
-                lineHeight: 1.5,
-                color: '#9ca3af',
-                textAlign: 'center',
-              }}
-            >
-              By creating an account or continuing with Google, you agree to the{' '}
-              <Link to="/terms" style={{ color: '#4f7c3f', fontWeight: 500 }}>Terms</Link>
-              {' '}and acknowledge the{' '}
-              <Link to="/privacy" style={{ color: '#4f7c3f', fontWeight: 500 }}>Privacy Policy</Link>.
-            </p>
+            {(official || hasOperatorLinks(operator)) ? (
+              <p
+                data-testid="auth-legal-notice"
+                style={{
+                  margin: googleSignIn ? '0.75rem 0 0' : '0.75rem 0 1.25rem',
+                  fontSize: '0.75rem',
+                  lineHeight: 1.5,
+                  color: '#9ca3af',
+                  textAlign: 'center',
+                }}
+              >
+                {official ? (
+                  <>
+                    By creating an account or continuing with Google, you agree to the{' '}
+                    <Link to="/terms" style={{ color: '#4f7c3f', fontWeight: 500 }}>Terms</Link>
+                    {' '}and acknowledge the{' '}
+                    <Link to="/privacy" style={{ color: '#4f7c3f', fontWeight: 500 }}>Privacy Policy</Link>.
+                  </>
+                ) : (
+                  <OperatorLegalText
+                    template={googleSignIn ? SIGNUP_OPERATOR_GOOGLE : SIGNUP_OPERATOR}
+                    operator={operator}
+                    linkStyle={{ color: '#4f7c3f', fontWeight: 500 }}
+                  />
+                )}
+              </p>
+            ) : (
+              <div aria-hidden="true" style={{ height: googleSignIn ? '0.75rem' : '2rem' }} />
+            )}
 
             {googleSignIn && (
               <div style={{

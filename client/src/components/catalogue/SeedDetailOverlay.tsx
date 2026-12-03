@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { get, post, patch, del, ApiError } from '../../lib/api';
 import { useAuth } from '../../context/AuthContext';
+import { useConfig } from '../../context/ConfigContext';
 import type {
   BrowseCard,
   CatalogueSeedDetail,
@@ -91,14 +92,16 @@ const MOBILE_TARGET: React.CSSProperties = { minHeight: 44, minWidth: 44 };
 // The one desktop message in the catalogue: subtle body text at the end of the
 // mobile detail, never a banner.
 export const MOBILE_DETAIL_DESKTOP_NOTE = 'To add, edit, or suggest a correction, visit Vernal on desktop.';
+export const MOBILE_DETAIL_DESKTOP_NOTE_INDEPENDENT = 'To add or edit, visit Vernal on desktop.';
 
 function MobileDesktopNote() {
+  const { official } = useConfig();
   return (
     <p
       data-testid="seed-detail-desktop-note"
       style={{ margin: 0, fontFamily: 'var(--font-ui)', fontSize: 13, lineHeight: 1.5, color: 'var(--c-text-3)' }}
     >
-      {MOBILE_DETAIL_DESKTOP_NOTE}
+      {official ? MOBILE_DETAIL_DESKTOP_NOTE : MOBILE_DETAIL_DESKTOP_NOTE_INDEPENDENT}
     </p>
   );
 }
@@ -352,6 +355,7 @@ interface CommunityDetailProps {
 }
 
 function CommunityDetail({ detail, isGuest, isMobile, onPromptAccount, onNavigateToGarden }: CommunityDetailProps) {
+  const { official } = useConfig();
   const [importStatus, setImportStatus] = useState<'idle' | 'loading' | 'added' | 'duplicate' | 'error'>('idle');
   const [importError, setImportError] = useState<string | null>(null);
   const [correctionOpen, setCorrectionOpen] = useState(false);
@@ -475,21 +479,23 @@ function CommunityDetail({ detail, isGuest, isMobile, onPromptAccount, onNavigat
         >
           {importLabel}
         </button>
-        <button
-          style={secondaryBtnStyle}
-          onClick={() => {
-            if (isGuest) { onPromptAccount(); return; }
-            setCorrectionOpen(true);
-          }}
-        >
-          Suggest a correction
-        </button>
+        {official && (
+          <button
+            style={secondaryBtnStyle}
+            onClick={() => {
+              if (isGuest) { onPromptAccount(); return; }
+              setCorrectionOpen(true);
+            }}
+          >
+            Suggest a correction
+          </button>
+        )}
         <Link to={`/guide?open=cambium:${detail.id}`} style={scheduleLinkStyle}>
           View planting schedule
         </Link>
       </div>
       )}
-      {!isMobile && correctionOpen && (
+      {official && !isMobile && correctionOpen && (
         <CorrectionModal
           cambiumSeedId={detail.id}
           seedName={detail.commonName}
@@ -515,6 +521,7 @@ interface PersonalDetailProps {
 }
 
 function PersonalDetail({ detail, isGuest, isMobile, onPromptAccount, onNavigateToGarden, onNavigateToCanvas, onDetailUpdated, onDeletingChange, onDeleted }: PersonalDetailProps) {
+  const { official } = useConfig();
   const [localRating, setLocalRating] = useState<number | null>(detail.userRating);
   const [localFav, setLocalFav] = useState(detail.isFavourite);
   const [notes, setNotes] = useState(detail.userNotes ?? '');
@@ -784,7 +791,7 @@ function PersonalDetail({ detail, isGuest, isMobile, onPromptAccount, onNavigate
               {statusLabel}
             </span>
           )}
-          {canContribute && (
+          {official && canContribute && (
             <span style={{ fontSize: 13, color: 'var(--c-text-3)' }}>
               {DESKTOP_MESSAGES.contribute}
             </span>
@@ -805,7 +812,7 @@ function PersonalDetail({ detail, isGuest, isMobile, onPromptAccount, onNavigate
         <Link to={`/guide?open=seed:${detail.id}`} style={scheduleLinkStyle}>
           View planting schedule
         </Link>
-        {canContribute && (
+        {official && canContribute && (
           <button
             style={secondaryBtnStyle}
             onClick={() => {
@@ -853,7 +860,7 @@ function PersonalDetail({ detail, isGuest, isMobile, onPromptAccount, onNavigate
           }}
         />
       )}
-      {!isMobile && contributeOpen && (
+      {official && !isMobile && contributeOpen && (
         <ContributeModal
           seed={detail}
           photoCount={photoCount}

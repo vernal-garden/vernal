@@ -12,7 +12,7 @@ const VERIFY_NOTICE =
 
 export default function RegisterPage() {
   const { isGuest, refetchAfterSignIn } = useAuth();
-  const { betaGate } = useConfig();
+  const { betaGate, official } = useConfig();
   const navigate = useNavigate();
 
   const [email, setEmail] = useState('');
@@ -31,7 +31,7 @@ export default function RegisterPage() {
   const [betaTermsDemanded, setBetaTermsDemanded] = useState(false);
 
   // Once the form has swapped to signing in, nothing is being created.
-  const showBetaTerms = (betaGate || betaTermsDemanded) && !alreadyExists;
+  const showBetaTerms = official && (betaGate || betaTermsDemanded) && !alreadyExists;
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();

@@ -6,6 +6,7 @@ import { secondaryTextStyle } from '../components/metrics/styles';
 import { WHATS_NEW } from '../content/whatsNew';
 import { openFeedbackPanel } from '../lib/feedbackPanel';
 import { MONTH_LONG, parseDay } from '../lib/guideDates';
+import { COPYRIGHT_NOTICE, NO_WARRANTY_NOTICE } from '../lib/legal';
 
 const REPO_URL = 'https://github.com/vernal-garden/vernal';
 
@@ -89,6 +90,8 @@ export default function AboutPage() {
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-4)' }}>
         <section style={sectionStyle} aria-label="License">
+          <p style={bodyStyle}>{COPYRIGHT_NOTICE}</p>
+          <p style={bodyStyle}>{NO_WARRANTY_NOTICE}</p>
           <p style={bodyStyle}>Vernal is open source under the GNU Affero General Public License v3.0.</p>
           <ExternalLink href={`${REPO_URL}/blob/main/LICENSE`} testId="about-license-link">
             Read the license

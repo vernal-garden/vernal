@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
 import { NavLink } from 'react-router-dom';
 import { ADMIN_BETA_COPY as COPY } from '../../lib/betaCopy';
+import { useConfig } from '../../context/ConfigContext';
 
 const linkBase: CSSProperties = {
   paddingBottom: 'var(--sp-1)',
@@ -19,6 +20,8 @@ const linkStyle = ({ isActive }: { isActive: boolean }): CSSProperties =>
 
 // Switches between the two Beta pages. NavLink sets aria-current="page" on the open one.
 export default function BetaSubnav() {
+  const { official } = useConfig();
+  if (!official) return null;
   return (
     <nav aria-label="Beta pages" style={{ display: 'flex', gap: 'var(--sp-4)' }}>
       <NavLink to="/admin/beta" end style={linkStyle}>
