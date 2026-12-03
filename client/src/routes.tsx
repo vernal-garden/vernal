@@ -1,4 +1,4 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, type ReactNode } from 'react';
 import { createBrowserRouter, Navigate, Outlet, type RouteObject } from 'react-router-dom';
 import ProtectedRoute from './components/ProtectedRoute';
 import GuestRoute from './components/GuestRoute';
@@ -36,6 +36,7 @@ import TermsPage from './pages/TermsPage';
 import NotFoundPage from './pages/NotFoundPage';
 import AdminRoute from './components/admin/AdminRoute';
 import AdminShell from './components/admin/AdminShell';
+import { useConfig } from './context/ConfigContext';
 
 // Admin pages load on demand so they stay out of the main bundle.
 const AdminSeedsPage = lazy(() => import('./pages/admin/SeedsPage'));
@@ -46,6 +47,12 @@ const AdminLifetimePage = lazy(() => import('./pages/admin/LifetimePage'));
 const AdminFeaturesPage = lazy(() => import('./pages/admin/FeaturesPage'));
 const AdminFeedbackPage = lazy(() => import('./pages/admin/FeedbackPage'));
 const AdminSystemPage = lazy(() => import('./pages/admin/SystemPage'));
+
+// The private beta exists only on the official server.
+function OfficialOnly({ to, children }: { to: string; children: ReactNode }) {
+  const { official } = useConfig();
+  return official ? <>{children}</> : <Navigate to={to} replace />;
+}
 
 const withErrorBoundary = (route: RouteObject): RouteObject => ({ ...route, errorElement: <RouteErrorBoundary /> });
 
@@ -179,8 +186,8 @@ const routes: RouteObject[] = [
           { path: 'seeds', element: <AdminSeedsPage /> },
           { path: 'moderation', element: <AdminModerationPage /> },
           { path: 'users', element: <AdminUsersPage /> },
-          { path: 'beta', element: <AdminBetaPage /> },
-          { path: 'beta/lifetime', element: <AdminLifetimePage /> },
+          { path: 'beta', element: <OfficialOnly to="/admin"><AdminBetaPage /></OfficialOnly> },
+          { path: 'beta/lifetime', element: <OfficialOnly to="/admin"><AdminLifetimePage /></OfficialOnly> },
           { path: 'features', element: <AdminFeaturesPage /> },
           { path: 'feedback', element: <AdminFeedbackPage /> },
           { path: 'system', element: <AdminSystemPage /> },
@@ -233,11 +240,19 @@ const routes: RouteObject[] = [
   {
     // No guard: the Google callback redirects here. The page handles accounts itself.
     path: '/private-beta',
-    element: <PrivateBetaPage />,
+    element: (
+      <OfficialOnly to="/">
+        <PrivateBetaPage />
+      </OfficialOnly>
+    ),
   },
   {
     path: '/beta-terms',
-    element: <BetaTermsPage />,
+    element: (
+      <OfficialOnly to="/">
+        <BetaTermsPage />
+      </OfficialOnly>
+    ),
   },
   {
     path: '/reset-password',

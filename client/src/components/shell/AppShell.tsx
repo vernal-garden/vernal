@@ -5,6 +5,7 @@ import GuestBanner from '../GuestBanner';
 import LifetimeStateBanner from '../lifetime/LifetimeStateBanner';
 import MicroFeedbackHost from '../MicroFeedbackHost';
 import { useIsMobile } from '../../hooks/useIsMobile';
+import { useConfig } from '../../context/ConfigContext';
 import BottomTabBar, { TAB_BAR_HEIGHT } from './BottomTabBar';
 import MobileTopBar, { TOP_BAR_HEIGHT } from './MobileTopBar';
 
@@ -25,6 +26,7 @@ const APP_NAV_HEIGHT = 52;
 // the canvas, where AppNav and the banners are in normal flow.
 export default function AppShell() {
   const isMobile = useIsMobile();
+  const { official } = useConfig();
   const { pathname } = useLocation();
   const isCanvas = pathname === '/';
 
@@ -62,7 +64,7 @@ export default function AppShell() {
       <>
         {!isCanvas && <AppNav />}
         <GuestBanner fixed={isCanvas} top="0px" onHeightChange={setBannerHeight} />
-        <LifetimeStateBanner fixed={isCanvas} top="0px" onHeightChange={setLifetimeBannerHeight} />
+        {official && <LifetimeStateBanner fixed={isCanvas} top="0px" onHeightChange={setLifetimeBannerHeight} />}
         <Outlet />
         {/* Room for the fixed pending-deletion banner so the last content can scroll clear of it. */}
         {!isCanvas && <div aria-hidden="true" style={{ height: 'var(--deletion-banner-h, 0px)' }} />}
@@ -75,7 +77,7 @@ export default function AppShell() {
     <>
       <MobileTopBar />
       <GuestBanner fixed top={SHELL_TOP_MOBILE} onHeightChange={setBannerHeight} />
-      <LifetimeStateBanner fixed top={SHELL_TOP_MOBILE} onHeightChange={setLifetimeBannerHeight} />
+      {official && <LifetimeStateBanner fixed top={SHELL_TOP_MOBILE} onHeightChange={setLifetimeBannerHeight} />}
       <main
         style={isCanvas ? undefined : {
           paddingTop: 'var(--shell-top)',

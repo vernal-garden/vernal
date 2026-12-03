@@ -1,5 +1,6 @@
 import { useEffect, type CSSProperties } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
+import { useConfig } from '../../context/ConfigContext';
 
 export const ADMIN_SECTIONS = [
   { path: 'seeds', label: 'Seed DB' },
@@ -30,6 +31,8 @@ const navLinkBase: CSSProperties = {
 // main area that scrolls on its own.
 export default function AdminShell() {
   const { pathname } = useLocation();
+  const { official } = useConfig();
+  const sections = official ? ADMIN_SECTIONS : ADMIN_SECTIONS.filter((s) => s.path !== 'beta');
   const section = sectionFor(pathname);
 
   useEffect(() => {
@@ -72,7 +75,7 @@ export default function AdminShell() {
         <div style={{ padding: 'var(--sp-4)', fontSize: 12, color: 'var(--c-text-3)' }}>Vernal Admin</div>
         <nav aria-label="Admin" style={{ flex: 1 }}>
           <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
-            {ADMIN_SECTIONS.map((s) => (
+            {sections.map((s) => (
               <li key={s.path}>
                 <NavLink
                   to={`/admin/${s.path}`}

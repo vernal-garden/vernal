@@ -84,6 +84,14 @@ describe('GET /api/config', () => {
     });
   });
 
+  it('reports guest mode on when independent, even with it stored off', async () => {
+    await pool.query('UPDATE beta_settings SET guest_mode_on = false WHERE id = 1');
+    invalidateBetaSettings();
+    setServerConfigForTests({ ...original, operator: 'independent' });
+    const res = await request(app).get('/api/config');
+    expect(res.body).toMatchObject({ official: false, guestMode: true });
+  });
+
   it('sends a failed settings read to the error handler', async () => {
     const spy = vi.spyOn(db, 'query').mockRejectedValueOnce(new Error('db down'));
     try {

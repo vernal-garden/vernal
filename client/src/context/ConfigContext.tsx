@@ -14,6 +14,8 @@ export interface ServerConfig {
   betaGate: boolean;
   guestMode: boolean;
   privateBetaVersion: PrivateBetaVersion;
+  official: boolean;
+  operator: { name: string | null; termsUrl: string | null; privacyUrl: string | null } | null;
 }
 
 // ── Loading ───────────────────────────────────────────────────────────────────
@@ -28,6 +30,8 @@ const DEFAULT_CONFIG: ServerConfig = {
   betaGate: false,
   guestMode: true,
   privateBetaVersion: 'applications_open',
+  official: true,
+  operator: null,
 };
 
 // The routes wait for the config, so a hung request must not blank the app.

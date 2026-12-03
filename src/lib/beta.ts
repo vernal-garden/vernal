@@ -36,11 +36,11 @@ const SETTINGS_SQL =
   'SELECT gate_on, guest_mode_on, supporter_access_on, gate_first_on_at FROM beta_settings WHERE id = 1';
 
 // Uncached read of the settings row, on a Pool or a transaction's client.
-// The private beta exists only on the official server, so the gate is off elsewhere.
+// The private beta exists only on the official server, so the gate is off and guests are always allowed elsewhere.
 export async function readBetaSettings(runner: Pool | PoolClient): Promise<BetaSettings> {
   const { rows } = await runner.query<SettingsRow>(SETTINGS_SQL);
   const settings = toSettings(rows[0]);
-  return isOfficialOperator() ? settings : { ...settings, gateOn: false };
+  return isOfficialOperator() ? settings : { ...settings, gateOn: false, guestModeOn: true };
 }
 
 // One pm2 instance, so an in-process cache is valid. Admin changes call

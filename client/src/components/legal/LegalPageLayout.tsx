@@ -66,10 +66,11 @@ export function ContactLink() {
 interface Props {
   title: string;
   testId: string;
+  showUpdated?: boolean;
   children: ReactNode;
 }
 
-export default function LegalPageLayout({ title, testId, children }: Props) {
+export default function LegalPageLayout({ title, testId, showUpdated = true, children }: Props) {
   const navigate = useNavigate();
 
   const goBack = () => {
@@ -113,7 +114,7 @@ export default function LegalPageLayout({ title, testId, children }: Props) {
 
         <h1
           style={{
-            margin: '0 0 var(--sp-1)',
+            margin: showUpdated ? '0 0 var(--sp-1)' : '0 0 var(--sp-6)',
             fontFamily: 'var(--font-display)',
             fontSize: 28,
             fontWeight: 600,
@@ -122,9 +123,11 @@ export default function LegalPageLayout({ title, testId, children }: Props) {
         >
           {title}
         </h1>
-        <p style={{ ...legalBodyStyle, fontSize: 13, color: 'var(--c-text-3)', marginBottom: 'var(--sp-6)' }}>
-          Last updated <time dateTime={LEGAL_UPDATED}>{LEGAL_UPDATED_LABEL}</time>
-        </p>
+        {showUpdated && (
+          <p style={{ ...legalBodyStyle, fontSize: 13, color: 'var(--c-text-3)', marginBottom: 'var(--sp-6)' }}>
+            Last updated <time dateTime={LEGAL_UPDATED}>{LEGAL_UPDATED_LABEL}</time>
+          </p>
+        )}
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-6)' }}>{children}</div>
       </main>

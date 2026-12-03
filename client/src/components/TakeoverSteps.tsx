@@ -1,6 +1,8 @@
 import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { BETA_HEADING_STYLE, BETA_TEXT_STYLE } from './BetaScreenLayout';
+import { useConfig } from '../context/ConfigContext';
+import { NOT_ME_VERIFIED_INDEPENDENT } from '../lib/selfHostCopy';
 import { ALREADY_VERIFIED_COPY, NOT_ME_EXPIRED_COPY, TAKEOVER_QUESTION_COPY } from '../lib/takeoverCopy';
 
 // The steps of the unverified-account question, rendered inside
@@ -88,6 +90,15 @@ export function TakeoverEmail({ email }: { email: string }) {
 // The account was already verified, so the link can't remove it (/not-me and
 // the verification link). Full-contrast text, not an error.
 export function AlreadyVerifiedStep({ testId }: { testId: string }) {
+  const { official } = useConfig();
+  if (!official) {
+    return (
+      <>
+        <StepHeading testId={testId}>{ALREADY_VERIFIED_COPY.heading}</StepHeading>
+        <StepText testId="already-verified-body">{NOT_ME_VERIFIED_INDEPENDENT}</StepText>
+      </>
+    );
+  }
   return (
     <>
       <StepHeading testId={testId}>{ALREADY_VERIFIED_COPY.heading}</StepHeading>

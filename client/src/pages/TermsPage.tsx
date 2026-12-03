@@ -1,8 +1,13 @@
 import { Link } from 'react-router-dom';
 import LegalPageLayout, { ContactLink, List, P, Section, legalLinkStyle } from '../components/legal/LegalPageLayout';
+import OperatorLegalPage from '../components/legal/OperatorLegalPage';
+import { useConfig } from '../context/ConfigContext';
 import { GOVERNING_STATE, OPERATOR_NAME } from '../lib/legal';
 
 export default function TermsPage() {
+  const { official } = useConfig();
+  if (!official) return <OperatorLegalPage title="Terms of Service" testId="terms-page" />;
+
   return (
     <LegalPageLayout title="Terms of Service" testId="terms-page">
       <P>
