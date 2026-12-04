@@ -50,16 +50,33 @@ interface SubscriptionRow {
   subscription_cancelled_at: string | null;
   stripe_customer_id: string | null;
   email_verified: boolean;
+  last_checkout: 'refused_country' | 'refused_country_unpaid' | null;
 }
 
 // GET /api/subscription
 router.get('/', async (req, res) => {
   try {
     const accountId = req.session!.account!.id;
+    // Read the row and clear the refusal stamp in one statement, so a stamp is
+    // shown once. A stamp older than 24 hours is cleared but not returned.
     const { rows } = await db.query<SubscriptionRow>(
-      `SELECT subscription_tier, beta_participant_at, subscription_interval, subscription_period_end,
-              subscription_cancelled_at, stripe_customer_id, email_verified
-       FROM accounts WHERE id = $1`,
+      `WITH old AS (
+         SELECT id, subscription_tier, beta_participant_at, subscription_interval,
+                subscription_period_end, subscription_cancelled_at, stripe_customer_id,
+                email_verified, checkout_refused_at, checkout_refused_kind
+         FROM accounts WHERE id = $1 FOR UPDATE
+       ), cleared AS (
+         UPDATE accounts a
+         SET checkout_refused_at = NULL, checkout_refused_kind = NULL
+         FROM old
+         WHERE a.id = old.id AND old.checkout_refused_at IS NOT NULL
+         RETURNING a.id
+       )
+       SELECT subscription_tier, beta_participant_at, subscription_interval, subscription_period_end,
+              subscription_cancelled_at, stripe_customer_id, email_verified,
+              CASE WHEN checkout_refused_at > NOW() - INTERVAL '24 hours'
+                   THEN checkout_refused_kind END AS last_checkout
+       FROM old`,
       [accountId],
     );
     if (rows.length === 0) {
@@ -80,6 +97,8 @@ router.get('/', async (req, res) => {
       hasCustomer: !!row.stripe_customer_id,
       // Checkout needs a verified email address.
       emailVerified: row.email_verified,
+      // A checkout refused for country, shown once (null when none or stale).
+      lastCheckout: row.last_checkout,
     });
   } catch (err) {
     logger.error('GET /subscription failed', err);

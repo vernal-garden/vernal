@@ -71,6 +71,66 @@ describe('GET /api/subscription', () => {
     expect(res.body.emailVerified).toBe(false);
   });
 
+  describe('lastCheckout', () => {
+    async function stamp(id: number, kind: string, ageSql: string) {
+      await pool.query(
+        `UPDATE accounts SET checkout_refused_at = NOW() - ${ageSql}::interval, checkout_refused_kind = $2 WHERE id = $1`,
+        [id, kind],
+      );
+    }
+    async function stampCols(id: number) {
+      const { rows } = await pool.query(
+        'SELECT checkout_refused_at, checkout_refused_kind FROM accounts WHERE id = $1',
+        [id],
+      );
+      return rows[0];
+    }
+
+    it('lastCheckout is null when nothing was refused', async () => {
+      await createUser('sub-lc-none@example.com');
+      const agent = await loginAgent('sub-lc-none@example.com');
+      const res = await agent.get('/api/subscription');
+      expect(res.body.lastCheckout).toBeNull();
+    });
+
+    it('returns refused_country once, then null', async () => {
+      const id = await createUser('sub-lc-once@example.com');
+      const agent = await loginAgent('sub-lc-once@example.com');
+      await stamp(id, 'refused_country', "'0 seconds'");
+      const first = await agent.get('/api/subscription');
+      expect(first.body.lastCheckout).toBe('refused_country');
+      const second = await agent.get('/api/subscription');
+      expect(second.body.lastCheckout).toBeNull();
+      expect(await stampCols(id)).toEqual({ checkout_refused_at: null, checkout_refused_kind: null });
+    });
+
+    it('returns refused_country_unpaid once', async () => {
+      const id = await createUser('sub-lc-unpaid@example.com');
+      const agent = await loginAgent('sub-lc-unpaid@example.com');
+      await stamp(id, 'refused_country_unpaid', "'0 seconds'");
+      const first = await agent.get('/api/subscription');
+      expect(first.body.lastCheckout).toBe('refused_country_unpaid');
+      const second = await agent.get('/api/subscription');
+      expect(second.body.lastCheckout).toBeNull();
+    });
+
+    it('ignores and clears a stamp older than 24 hours', async () => {
+      const id = await createUser('sub-lc-old@example.com');
+      const agent = await loginAgent('sub-lc-old@example.com');
+      await stamp(id, 'refused_country', "'25 hours'");
+      const res = await agent.get('/api/subscription');
+      expect(res.body.lastCheckout).toBeNull();
+      expect(await stampCols(id)).toEqual({ checkout_refused_at: null, checkout_refused_kind: null });
+    });
+
+    it('rejects a stamp time without a kind', async () => {
+      const id = await createUser('sub-lc-pair@example.com');
+      await expect(
+        pool.query('UPDATE accounts SET checkout_refused_at = NOW() WHERE id = $1', [id]),
+      ).rejects.toThrow(/accounts_checkout_refused_pair/);
+    });
+  });
+
   it('returns 401 with no session', async () => {
     const res = await request(app).get('/api/subscription');
     expect(res.status).toBe(401);

@@ -552,8 +552,8 @@ describe.skipIf(!WEBHOOK_SECRET)('owner events and alerts', () => {
 
   it('a no_payment_required subscription checkout counts, with a zero amount', async () => {
     const account = await createAccount();
-    // Retrieved twice: by the country check (no default payment method, so the
-    // US address alone decides), then for the alert's interval.
+    // Retrieved once, for the alert's interval. The country check reads only
+    // the billing address on a no-payment checkout.
     retrieveSub.mockResolvedValue(sub('sub_start_5', account.customer) as never);
     const session = checkoutSession(account.customer, {
       mode: 'subscription',
@@ -815,6 +815,7 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only checkout', () => {
   const OWNER = 'owner-alerts@example.test';
   const REFUNDED = 'Refunded: paid plans are US-only at launch.';
   const CANCELLED = 'Cancelled: paid plans are US-only at launch.';
+  const DISPUTED = 'Refund blocked: the payment is disputed. Handle it in the Stripe Dashboard.';
   let warn: MockInstance;
 
   beforeEach(async () => {
@@ -827,6 +828,16 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only checkout', () => {
     process.env.ALERT_EMAIL_TO = '';
     warn.mockRestore();
   });
+
+  // The refusal stamp GET /api/subscription reads; `recent` is null when unstamped.
+  async function stampOf(id: number) {
+    const { rows } = await pool.query<{ kind: string | null; recent: boolean | null }>(
+      `SELECT checkout_refused_kind AS kind, checkout_refused_at > NOW() - INTERVAL '1 minute' AS recent
+         FROM accounts WHERE id = $1`,
+      [id],
+    );
+    return rows[0];
+  }
 
   async function checks() {
     const { rows } = await pool.query<{ country: string | null; plan: string; check_kind: string }>(
@@ -949,9 +960,9 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only checkout', () => {
     retrievePi.mockResolvedValue(intent(null) as never);
     createRefund.mockResolvedValue({ id: 're_4' } as never);
     const session = lifetimeSession(customer, 'US');
-    await sendEvent('checkout.session.completed', session);
+    await sendEvent('checkout.session.completed', session, 'evt_no_card_country');
     expect(createRefund).toHaveBeenCalledTimes(1);
-    expect(warn).toHaveBeenCalledWith('No card country on a paid checkout; refusing it', { sessionId: session.id });
+    expect(warn).toHaveBeenCalledWith('No card country on a paid checkout; refusing it', { eventId: 'evt_no_card_country' });
     expect(await checks()).toEqual([[null, 'lifetime', 'card_country']]);
     expect((await accountRow(id)).subscription_tier).toBe('free');
     await vi.waitFor(() => expect(alerts()).toHaveLength(1));
@@ -1083,45 +1094,225 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only checkout', () => {
     expect(await accountRow(other.id)).toMatchObject({ subscription_tier: 'supporter', stripe_subscription_id: 'sub_keep_other' });
   });
 
-  it('no_payment_required with a GB default card: cancelled, not refunded, alerted', async () => {
+  it('no_payment_required with a US address and a GB default card is allowed: the card is never looked at', async () => {
     const { customer } = await createAccount();
     retrieveSub.mockResolvedValue(freeSub('sub_free_gb', customer, 'GB') as never);
-    cancelSub.mockResolvedValue(sub('sub_free_gb', customer, 'canceled') as never);
     const session = subscriptionSession(customer, 'sub_free_gb', 'US', { payment_status: 'no_payment_required', amount_total: 0 });
     expect((await sendEvent('checkout.session.completed', session)).status).toBe(200);
-    expect(retrieveSub).toHaveBeenCalledWith('sub_free_gb', { expand: ['default_payment_method'] });
+    expect(retrieveSub).not.toHaveBeenCalledWith('sub_free_gb', { expand: ['default_payment_method'] });
     expect(listInvoicePayments).not.toHaveBeenCalled();
     expect(retrievePi).not.toHaveBeenCalled();
     expect(createRefund).not.toHaveBeenCalled();
-    expect(cancelSub).toHaveBeenCalledWith('sub_free_gb');
-    expect(await kinds()).toEqual([]);
-    expect(await checks()).toEqual([['GB', 'monthly', 'card_country']]);
-    await vi.waitFor(() => expect(alerts()).toHaveLength(1));
-    expect(lines(2)).toEqual(['Monthly, GB, $0.00.', CANCELLED]);
-  });
-
-  it('no_payment_required with no default card and a US address is allowed', async () => {
-    const { customer } = await createAccount();
-    retrieveSub.mockResolvedValue(freeSub('sub_free_us', customer, undefined) as never);
-    const session = subscriptionSession(customer, 'sub_free_us', 'US', { payment_status: 'no_payment_required', amount_total: 0 });
-    await sendEvent('checkout.session.completed', session);
     expect(cancelSub).not.toHaveBeenCalled();
-    expect(createRefund).not.toHaveBeenCalled();
     expect(await kinds()).toEqual(['subscription_started']);
     expect(await checks()).toEqual([]);
   });
 
-  it('no_payment_required with no default card and a FR address is cancelled on the address', async () => {
-    const { customer } = await createAccount();
-    retrieveSub.mockResolvedValue(freeSub('sub_free_fr', customer, undefined) as never);
+  it('no-payment session with US address and no card grants as today', async () => {
+    const { id, customer } = await createAccount();
+    retrieveSub.mockResolvedValue(sub('sub_free_us', customer) as never);
+    const session = subscriptionSession(customer, 'sub_free_us', 'US', {
+      payment_status: 'no_payment_required',
+      amount_total: 0,
+      metadata: { accountId: String(id) },
+    });
+    expect((await sendEvent('checkout.session.completed', session)).status).toBe(200);
+    expect(retrieveSub).not.toHaveBeenCalledWith('sub_free_us', { expand: ['default_payment_method'] });
+    expect(retrievePi).not.toHaveBeenCalled();
+    expect(cancelSub).not.toHaveBeenCalled();
+    expect(createRefund).not.toHaveBeenCalled();
+    expect(await kinds()).toEqual(['subscription_started']);
+    expect(await checks()).toEqual([]);
+    expect(await stampOf(id)).toEqual({ kind: null, recent: null });
+  });
+
+  it('no-payment session with FR address is refused: no access, row billing_address, no refund call, stamp refused_country_unpaid', async () => {
+    const { id, customer } = await createAccount();
+    // The subscription's created event landed first, so there is access to take back.
+    retrieveSub.mockResolvedValueOnce(sub('sub_free_fr', customer) as never);
+    await sendEvent('customer.subscription.created', sub('sub_free_fr', customer));
+    expect((await accountRow(id)).subscription_tier).toBe('supporter');
+
+    retrieveSub.mockResolvedValue(sub('sub_free_fr', customer) as never);
     cancelSub.mockResolvedValue(sub('sub_free_fr', customer, 'canceled') as never);
-    const session = subscriptionSession(customer, 'sub_free_fr', 'FR', { payment_status: 'no_payment_required', amount_total: 0 });
-    await sendEvent('checkout.session.completed', session);
+    const session = subscriptionSession(customer, 'sub_free_fr', 'FR', {
+      payment_status: 'no_payment_required',
+      amount_total: 0,
+      metadata: { accountId: String(id) },
+    });
+    expect((await sendEvent('checkout.session.completed', session)).status).toBe(200);
+    expect(retrieveSub).not.toHaveBeenCalledWith('sub_free_fr', { expand: ['default_payment_method'] });
+    expect(retrievePi).not.toHaveBeenCalled();
     expect(cancelSub).toHaveBeenCalledWith('sub_free_fr');
     expect(createRefund).not.toHaveBeenCalled();
+    expect(await accountRow(id)).toMatchObject({ subscription_tier: 'free', stripe_subscription_id: null });
     expect(await checks()).toEqual([['FR', 'monthly', 'billing_address']]);
+    expect(await kinds()).toEqual([]);
+    expect(await stampOf(id)).toEqual({ kind: 'refused_country_unpaid', recent: true });
     await vi.waitFor(() => expect(alerts()).toHaveLength(1));
     expect(lines(2)).toEqual(['Monthly, FR, $0.00.', CANCELLED]);
+  });
+
+  it('no-payment lifetime session with FR address is refused without a refund call', async () => {
+    const { id, customer } = await createAccount();
+    const session = lifetimeSession(customer, 'FR', {
+      payment_status: 'no_payment_required',
+      payment_intent: null,
+      amount_total: 0,
+      metadata: { accountId: String(id), plan: 'lifetime' },
+    });
+    expect((await sendEvent('checkout.session.completed', session)).status).toBe(200);
+    expect(createRefund).not.toHaveBeenCalled();
+    expect(retrievePi).not.toHaveBeenCalled();
+    expect(cancelSub).not.toHaveBeenCalled();
+    expect(await accountRow(id)).toMatchObject({ subscription_tier: 'free', subscription_interval: null });
+    expect(await checks()).toEqual([['FR', 'lifetime', 'billing_address']]);
+    expect(await kinds()).toEqual([]);
+    expect(await stampOf(id)).toEqual({ kind: 'refused_country_unpaid', recent: true });
+    await vi.waitFor(() => expect(alerts()).toHaveLength(1));
+    expect(lines(2)).toEqual(['Lifetime, FR, $0.00.', CANCELLED]);
+  });
+
+  it.each([
+    ['refunded', 'lifetime'],
+    ['no payment found', 'subscription'],
+  ])('refused paid checkout stamps the account refused_country (%s)', async (_label, kind) => {
+    const { id, customer } = await createAccount();
+    retrievePi.mockResolvedValue(intent('GB') as never);
+    createRefund.mockResolvedValue({ id: 're_stamp' } as never);
+    let session;
+    if (kind === 'lifetime') {
+      session = lifetimeSession(customer, 'US', { metadata: { accountId: String(id), plan: 'lifetime' } });
+    } else {
+      listInvoicePayments.mockResolvedValue({ data: [] } as never);
+      retrieveSub.mockResolvedValue(sub('sub_stamp_nopay', customer) as never);
+      cancelSub.mockResolvedValue(sub('sub_stamp_nopay', customer, 'canceled') as never);
+      session = subscriptionSession(customer, 'sub_stamp_nopay', 'US', { metadata: { accountId: String(id), plan: 'monthly' } });
+    }
+    expect((await sendEvent('checkout.session.completed', session)).status).toBe(200);
+    expect(await stampOf(id)).toEqual({ kind: 'refused_country', recent: true });
+  });
+
+  it.each(['charge_disputed', 'refund_disputed_payment'])(
+    'disputed refund (%s) returns 200: no access, row recorded, alert contains DISPUTED_LINE, subscription cancelled, no stamp',
+    async (code) => {
+      const { id, customer } = await createAccount();
+      retrieveSub.mockResolvedValueOnce(sub('sub_disputed', customer) as never);
+      await sendEvent('customer.subscription.created', sub('sub_disputed', customer));
+      expect((await accountRow(id)).subscription_tier).toBe('supporter');
+
+      retrievePi.mockResolvedValue(intent('GB') as never);
+      retrieveSub.mockResolvedValue(sub('sub_disputed', customer) as never);
+      cancelSub.mockResolvedValue(sub('sub_disputed', customer, 'canceled') as never);
+      createRefund.mockRejectedValue(
+        new Stripe.errors.StripeInvalidRequestError({ type: 'invalid_request_error', code, message: 'Disputed.' } as never),
+      );
+      const session = subscriptionSession(customer, 'sub_disputed', 'US', { metadata: { accountId: String(id), plan: 'annual' } });
+      const res = await sendEvent('checkout.session.completed', session, `evt_disputed_${code}`);
+      expect(res.status).toBe(200);
+      expect(createRefund).toHaveBeenCalledTimes(1);
+      expect(cancelSub).toHaveBeenCalledWith('sub_disputed');
+      expect(await accountRow(id)).toMatchObject({ subscription_tier: 'free', stripe_subscription_id: null });
+      expect(await checks()).toEqual([['GB', 'annual', 'card_country']]);
+      expect(await stampOf(id)).toEqual({ kind: null, recent: null });
+      const { rowCount } = await pool.query('SELECT 1 FROM stripe_events WHERE event_id = $1', [`evt_disputed_${code}`]);
+      expect(rowCount).toBe(1);
+      await vi.waitFor(() => expect(alerts()).toHaveLength(1));
+      expect(lines(2)).toEqual(['Annual, GB, $5.00.', DISPUTED]);
+      expect(alerts()[0].text).not.toContain('Refunded:');
+    },
+  );
+
+  it("other refund error (StripeInvalidRequestError code 'amount_too_large') returns 500, no country row, event not recorded", async () => {
+    const { id, customer } = await createAccount();
+    retrievePi.mockResolvedValue(intent('GB') as never);
+    createRefund.mockRejectedValue(
+      new Stripe.errors.StripeInvalidRequestError({
+        type: 'invalid_request_error',
+        code: 'amount_too_large',
+        message: 'Amount too large.',
+      } as never),
+    );
+    const session = lifetimeSession(customer, 'US', { metadata: { accountId: String(id) } });
+    const res = await sendEvent('checkout.session.completed', session, 'evt_refund_too_large');
+    expect(res.status).toBe(500);
+    expect(await checks()).toEqual([]);
+    expect(await stampOf(id)).toEqual({ kind: null, recent: null });
+    const { rowCount } = await pool.query("SELECT 1 FROM stripe_events WHERE event_id = 'evt_refund_too_large'");
+    expect(rowCount).toBe(0);
+  });
+
+  it.each([
+    ['no metadata', undefined],
+    ['a non-numeric accountId', { accountId: 'abc' }],
+    ['a zero accountId', { accountId: '0' }],
+    ['an out-of-range accountId', { accountId: '99999999999' }],
+  ])('refused session with no accountId in metadata refunds, records and alerts without a stamp (%s)', async (_label, metadata) => {
+    const { id, customer } = await createAccount();
+    retrievePi.mockResolvedValue(intent('GB') as never);
+    createRefund.mockResolvedValue({ id: 're_nometa' } as never);
+    const session = lifetimeSession(customer, 'US', metadata ? { metadata } : {});
+    expect((await sendEvent('checkout.session.completed', session)).status).toBe(200);
+    expect(createRefund).toHaveBeenCalledTimes(1);
+    expect(await checks()).toEqual([['GB', 'lifetime', 'card_country']]);
+    expect(await stampOf(id)).toEqual({ kind: null, recent: null });
+    await vi.waitFor(() => expect(alerts()).toHaveLength(1));
+    expect(lines(2)).toEqual(['Lifetime, GB, $40.00.', REFUNDED]);
+  });
+
+  it('log lines carry no session ID', async () => {
+    const info = vi.spyOn(logger, 'info');
+    const error = vi.spyOn(logger, 'error');
+    try {
+      const sessionIds: string[] = [];
+
+      // Refused paid with no card country (warn), then refunded.
+      const a = await createAccount();
+      retrievePi.mockResolvedValue(intent(null) as never);
+      createRefund.mockResolvedValue({ id: 're_log' } as never);
+      const paid = lifetimeSession(a.customer, 'US', { metadata: { accountId: String(a.id) } });
+      sessionIds.push(paid.id);
+      await sendEvent('checkout.session.completed', paid, 'evt_log_paid');
+
+      // Refused paid with no payment found to refund (error).
+      const b = await createAccount();
+      retrievePi.mockResolvedValue(intent('GB') as never);
+      listInvoicePayments.mockResolvedValue({ data: [] } as never);
+      retrieveSub.mockResolvedValue(sub('sub_log_nopay', b.customer) as never);
+      cancelSub.mockResolvedValue(sub('sub_log_nopay', b.customer, 'canceled') as never);
+      const nopay = subscriptionSession(b.customer, 'sub_log_nopay', 'US');
+      sessionIds.push(nopay.id);
+      await sendEvent('checkout.session.completed', nopay, 'evt_log_nopay');
+
+      // Refused unpaid.
+      const c = await createAccount();
+      retrieveSub.mockResolvedValue(sub('sub_log_free', c.customer) as never);
+      cancelSub.mockResolvedValue(sub('sub_log_free', c.customer, 'canceled') as never);
+      const unpaid = subscriptionSession(c.customer, 'sub_log_free', 'FR', { payment_status: 'no_payment_required', amount_total: 0 });
+      sessionIds.push(unpaid.id);
+      await sendEvent('checkout.session.completed', unpaid, 'evt_log_unpaid');
+
+      // A delayed payment that failed.
+      const d = await createAccount();
+      const failed = checkoutSession(d.customer, { payment_status: 'unpaid' });
+      sessionIds.push(failed.id);
+      await sendEvent('checkout.session.async_payment_failed', failed, 'evt_log_failed');
+
+      const allCalls = [info, warn, error].flatMap((spy) => spy.mock.calls);
+      expect(allCalls.length).toBeGreaterThan(0);
+      const text = JSON.stringify(allCalls);
+      for (const sid of sessionIds) expect(text).not.toContain(sid);
+      expect(text).not.toContain('sessionId');
+
+      expect(warn).toHaveBeenCalledWith('No card country on a paid checkout; refusing it', { eventId: 'evt_log_paid' });
+      expect(error).toHaveBeenCalledWith('No payment found to refund for a refused checkout; refund it by hand', undefined, {
+        eventId: 'evt_log_nopay',
+      });
+      expect(warn).toHaveBeenCalledWith('Stripe delayed payment failed', { eventId: 'evt_log_failed' });
+    } finally {
+      info.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it('a delayed lifetime payment from outside the US is refused too', async () => {

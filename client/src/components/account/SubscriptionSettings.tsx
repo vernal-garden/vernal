@@ -13,6 +13,17 @@ import { OUTSIDE_US, residenceName } from '../../lib/usStates';
 import ResidenceStateForm from '../lifetime/ResidenceStateForm';
 import { useConfig } from '../../context/ConfigContext';
 import { ALL_FEATURES_ON } from '../../lib/selfHostCopy';
+import { US_BILLING_COUNTRIES, OTHER_BILLING_COUNTRIES } from '../../lib/billingCountries';
+
+// Amendment 2 working text; Vernal MD gives final words.
+const COUNTRY_LABEL = 'Where is your billing address?';
+const COUNTRY_ERROR = 'Choose where your billing address is.';
+const COUNTRY_REFUSAL = 'Paid plans need a US billing address for now. Everything in Vernal Free stays open to you.';
+const CHECKOUT_NOTICES = {
+  refused_country:
+    'Your payment was refunded. Paid plans need a US billing address and a card issued in the US for now. Your garden and everything in Vernal Free are unchanged.',
+  refused_country_unpaid: "Checkout didn't go through: paid plans are US-only at launch. Nothing was charged.",
+} as const;
 
 const SUPPORTER_FEATURES = [
   'Soil readings — track pH and nutrients per bed over time',
@@ -184,16 +195,34 @@ function FreeView({
   const [refusedUnverified, setRefusedUnverified] = useState(false);
   const unverified = !emailVerified || refusedUnverified;
   const verification = useResendVerification(onVerified);
+  // '' is "Choose…". Kept for the visit (not saved), so changing interval or a refusal doesn't re-ask.
+  const [country, setCountry] = useState('');
+  const [countryError, setCountryError] = useState(false);
+  const [refusedCountry, setRefusedCountry] = useState(false);
+  const countrySelectRef = useRef<HTMLSelectElement>(null);
+
+  function handleCountryChange(code: string) {
+    setCountry(code);
+    // Any change clears both lines; the client never needs the server's allow-list.
+    setCountryError(false);
+    setRefusedCountry(false);
+  }
 
   async function handleBecomeSupporter() {
     if (!revealed) {
       setRevealed(true);
       return;
     }
+    if (country === '') {
+      setCountryError(true);
+      countrySelectRef.current?.focus();
+      return;
+    }
     setCheckoutLoading(true);
     setCheckoutError(null);
+    setRefusedCountry(false);
     try {
-      const res = await post<{ url: string }>('/api/subscription/checkout', { interval });
+      const res = await post<{ url: string }>('/api/subscription/checkout', { interval, billingCountry: country });
       if (!res?.url) throw new Error('No checkout URL returned');
       window.location.href = res.url;
     } catch (e) {
@@ -204,6 +233,16 @@ function FreeView({
       }
       if (body?.code === 'email_unverified') {
         setRefusedUnverified(true);
+        setCheckoutLoading(false);
+        return;
+      }
+      if (body?.code === 'country_not_supported') {
+        setRefusedCountry(true);
+        setCheckoutLoading(false);
+        return;
+      }
+      if (body?.code === 'country_required') {
+        setCountryError(true);
         setCheckoutLoading(false);
         return;
       }
@@ -234,6 +273,69 @@ function FreeView({
 
         {revealed && <IntervalSelector selected={interval} onSelect={setInterval_} disabled={unverified} />}
 
+        {revealed && (
+          <div style={{ margin: 'var(--sp-3) 0 0' }}>
+            <label
+              htmlFor="billing-country"
+              style={{
+                display: 'block',
+                marginBottom: 'var(--sp-2)',
+                fontFamily: 'var(--font-ui)',
+                fontSize: 14,
+                fontWeight: 600,
+                color: 'var(--c-text)',
+              }}
+            >
+              {COUNTRY_LABEL}
+            </label>
+            <select
+              id="billing-country"
+              ref={countrySelectRef}
+              value={country}
+              onChange={(e) => handleCountryChange(e.target.value)}
+              disabled={unverified}
+              aria-describedby={
+                [countryError ? 'billing-country-error' : null, refusedCountry ? 'billing-country-refusal' : null]
+                  .filter(Boolean)
+                  .join(' ') || undefined
+              }
+              style={{
+                width: '100%',
+                minHeight: 44,
+                padding: '0 var(--sp-3)',
+                fontFamily: 'var(--font-ui)',
+                fontSize: 14,
+                color: 'var(--c-text)',
+                background: 'var(--c-surface)',
+                border: `1px solid ${countryError ? 'var(--c-danger)' : 'var(--c-border)'}`,
+                borderRadius: 'var(--r-md)',
+                ...(unverified ? disabledSt : {}),
+              }}
+            >
+              <option value="">Choose…</option>
+              <optgroup label="United States and territories">
+                {US_BILLING_COUNTRIES.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.name}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="Other countries">
+                {OTHER_BILLING_COUNTRIES.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.name}
+                  </option>
+                ))}
+              </optgroup>
+            </select>
+            {countryError && (
+              <p id="billing-country-error" style={errorTextSt}>
+                {COUNTRY_ERROR}
+              </p>
+            )}
+          </div>
+        )}
+
         <div style={{ marginTop: 'var(--sp-4)', display: 'flex', alignItems: 'center', gap: 'var(--sp-4)' }}>
           <button
             type="button"
@@ -248,6 +350,17 @@ function FreeView({
             Why support Vernal?
           </button>
         </div>
+
+        {revealed && (
+          // Stays mounted so the text change is announced, including on a repeat refusal.
+          <p
+            id="billing-country-refusal"
+            role="status"
+            style={{ ...bodyTextSt, marginTop: refusedCountry ? 'var(--sp-3)' : 0 }}
+          >
+            {refusedCountry ? COUNTRY_REFUSAL : ''}
+          </p>
+        )}
 
         {unverified && (
           <div style={{ marginTop: 'var(--sp-3)' }}>
@@ -357,6 +470,7 @@ function SupporterView({ data }: { data: SubscriptionData }) {
 // ── Beta participant ──────────────────────────────────────────────────────────
 
 const SAVED_CLEAR_MS = 5000;
+const RELOAD_BACKOFF_MS = [0, 2000, 5000, 10000, 20000];
 
 // The tester's state for the lifetime tier: the form until answered, then the
 // answer with a Change button.
@@ -482,12 +596,27 @@ function BillingSubscription() {
   const [searchParams] = useSearchParams();
   const subscribed = searchParams.get('subscribed') === 'true';
   const [notice, setNotice] = useState<string | null>(null);
+  // The server returns lastCheckout once and clears it, but this tab reloads more than once
+  // after Stripe. Latch the first non-null value and never clear it on a later reload.
+  const [checkoutRefusal, setCheckoutRefusal] = useState<keyof typeof CHECKOUT_NOTICES | null>(null);
+  useEffect(() => {
+    const kind = data?.lastCheckout;
+    if (kind) setCheckoutRefusal((prev) => prev ?? kind);
+  }, [data]);
 
+  // The webhook can take several seconds (a refusal makes sequential Stripe calls), so keep
+  // reloading on a backoff until the grant or a refusal notice shows up.
+  const settled = data?.isSupporter === true || checkoutRefusal !== null;
+  const settledRef = useRef(settled);
+  settledRef.current = settled;
   useEffect(() => {
     if (!subscribed) return;
-    reload();
-    const t = setTimeout(reload, 2000);
-    return () => clearTimeout(t);
+    const timers = RELOAD_BACKOFF_MS.map((ms) =>
+      setTimeout(() => {
+        if (!settledRef.current) reload();
+      }, ms),
+    );
+    return () => timers.forEach(clearTimeout);
   }, [subscribed, reload]);
 
   // Ask once per page load, when the upgrade confirmation is showing.
@@ -504,22 +633,41 @@ function BillingSubscription() {
     <section>
       <SubscriptionHeading />
 
-      {subscribed && data && (
+      {checkoutRefusal ? (
+        // Takes the welcome's spot and style, replacing the welcome and "Changes may take a moment".
         <div
+          role="status"
           style={{
             marginBottom: 'var(--sp-4)',
             padding: 'var(--sp-3) var(--sp-4)',
-            background: data.isSupporter ? 'var(--c-success-bg)' : 'var(--c-info-bg)',
-            color: data.isSupporter ? 'var(--c-success)' : 'var(--c-info)',
+            background: 'var(--c-info-bg)',
+            color: 'var(--c-info)',
             borderRadius: 'var(--r-md)',
             fontFamily: 'var(--font-ui)',
             fontSize: 14,
           }}
         >
-          {data.isSupporter
-            ? 'Welcome to Vernal Supporter. Thanks for supporting the project.'
-            : 'Changes may take a moment to reflect.'}
+          {CHECKOUT_NOTICES[checkoutRefusal]}
         </div>
+      ) : (
+        subscribed &&
+        data && (
+          <div
+            style={{
+              marginBottom: 'var(--sp-4)',
+              padding: 'var(--sp-3) var(--sp-4)',
+              background: data.isSupporter ? 'var(--c-success-bg)' : 'var(--c-info-bg)',
+              color: data.isSupporter ? 'var(--c-success)' : 'var(--c-info)',
+              borderRadius: 'var(--r-md)',
+              fontFamily: 'var(--font-ui)',
+              fontSize: 14,
+            }}
+          >
+            {data.isSupporter
+              ? 'Welcome to Vernal Supporter. Thanks for supporting the project.'
+              : 'Changes may take a moment to reflect.'}
+          </div>
+        )
       )}
 
       {notice && (

@@ -13,7 +13,7 @@ test('checkout session returns a Stripe URL', async ({ request }) => {
   await request.post('/api/auth/login',
     { data: { email: user.email, password: user.password } });
   const response = await request.post('/api/subscription/checkout',
-    { data: { interval: 'monthly' } });
+    { data: { interval: 'monthly', billingCountry: 'US' } });
   expect(response.ok()).toBeTruthy();
   expect((await response.json()).url).toMatch(
     /^https:\/\/checkout\.stripe\.com\//
