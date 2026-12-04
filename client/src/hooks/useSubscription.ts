@@ -13,6 +13,11 @@ export interface SubscriptionData {
   hasCustomer: boolean;
   /** Checkout is refused until the account's email address is verified. */
   emailVerified: boolean;
+  /**
+   * Set once, right after the webhook refused a checkout for country; the server clears it on
+   * that read. The tab reloads more than once, so the consumer must latch it.
+   */
+  lastCheckout?: 'refused_country' | 'refused_country_unpaid' | null;
 }
 
 export function useSubscription() {

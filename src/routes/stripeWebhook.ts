@@ -1,11 +1,12 @@
 import type { Request, Response } from 'express';
 import type { PoolClient } from 'pg';
-import type Stripe from 'stripe';
+import Stripe from 'stripe';
 import { db } from '../lib/db';
 import { getStripe } from '../lib/stripe';
 import { logger } from '../lib/logger';
 import { cancelSubscriptionNow, retrieveSubscription } from '../lib/billing';
 import { formatUsd, recordOwnerEvent, sendOwnerAlert } from '../lib/ownerAlerts';
+import { checkoutAllowed, recordCountryCheck, type CheckKind, type CheckoutPlan } from '../lib/checkoutCountry';
 
 // POST /api/webhooks/stripe — mounted directly in src/index.ts so it can use
 // express.raw() ahead of the global express.json() middleware.
@@ -217,6 +218,173 @@ async function planLifetimeGrant(session: Stripe.Checkout.Session): Promise<Appl
   };
 }
 
+function stripeErrorCode(err: unknown): string | undefined {
+  return err instanceof Stripe.errors.StripeError ? err.code : undefined;
+}
+
+// The issuing country of the card behind a payment intent's latest charge;
+// null when there is no card or Stripe doesn't report its country.
+async function cardCountryOf(paymentIntentId: string): Promise<string | null> {
+  const intent = await getStripe().paymentIntents.retrieve(paymentIntentId, { expand: ['latest_charge'] });
+  const charge = intent.latest_charge;
+  if (!charge || typeof charge === 'string') return null;
+  return charge.payment_method_details?.card?.country ?? null;
+}
+
+// The payment intent that paid an invoice. `invoice.payments` is only there
+// when expanded and is itself a paged list, so the invoice payments API is
+// used instead.
+async function invoicePaymentIntent(invoiceId: string): Promise<string | null> {
+  const { data } = await getStripe().invoicePayments.list({ invoice: invoiceId, limit: 10 });
+  const intents = data.filter((p) => p.payment.type === 'payment_intent');
+  const chosen = intents.find((p) => p.status === 'paid') ?? intents[0];
+  return idOf(chosen?.payment.payment_intent);
+}
+
+type CountryRefusal = { kind: CheckKind; country: string | null };
+
+// The billing address is checked first, so it wins when both fail. A paid
+// checkout must also show an allowed card country (unknown counts as not
+// allowed). A no-payment checkout is judged on its billing address alone;
+// its card is never looked at.
+async function countryRefusalOf(
+  session: Stripe.Checkout.Session,
+  paymentIntent: string | null,
+): Promise<CountryRefusal | null> {
+  const address = session.customer_details?.address?.country ?? null;
+  if (!checkoutAllowed(address)) return { kind: 'billing_address', country: address };
+  if (session.payment_status === 'no_payment_required') return null;
+
+  const card = paymentIntent ? await cardCountryOf(paymentIntent) : null;
+  return checkoutAllowed(card) ? null : { kind: 'card_country', country: card };
+}
+
+const PLAN_LABELS: Record<CheckoutPlan, string> = { monthly: 'Monthly', annual: 'Annual', lifetime: 'Lifetime' };
+
+async function checkoutPlanOf(session: Stripe.Checkout.Session): Promise<CheckoutPlan> {
+  const plan = session.metadata?.plan;
+  if (plan === 'monthly' || plan === 'annual' || plan === 'lifetime') return plan;
+  if (session.mode === 'payment') return 'lifetime';
+  const subId = idOf(session.subscription);
+  const interval = (subId ? await retrieveSubscription(subId) : null)?.items.data[0]?.price.recurring?.interval;
+  if (interval === 'month') return 'monthly';
+  if (interval === 'year') return 'annual';
+  logger.warn('Could not tell the plan of a refused checkout; counted as monthly');
+  return 'monthly';
+}
+
+type RefundResult = 'refunded' | 'disputed' | 'no_payment';
+
+// The idempotency key covers a retry after the transaction failed. A charge
+// that is already refunded counts as done. A disputed charge can't be
+// refunded; the owner handles it in Stripe. With no payment to refund, the
+// owner is told to refund by hand. Any other error fails the event.
+async function refundInFull(sessionId: string, eventId: string, paymentIntent: string | null): Promise<RefundResult> {
+  if (!paymentIntent) {
+    logger.error('No payment found to refund for a refused checkout; refund it by hand', undefined, { eventId });
+    return 'no_payment';
+  }
+  try {
+    await getStripe().refunds.create(
+      { payment_intent: paymentIntent },
+      { idempotencyKey: `country-refund-${sessionId}` },
+    );
+  } catch (err) {
+    const code = stripeErrorCode(err);
+    if (code === 'charge_disputed' || code === 'refund_disputed_payment') return 'disputed';
+    if (code !== 'charge_already_refunded') throw err;
+  }
+  return 'refunded';
+}
+
+const REFUNDED_LINE = 'Refunded: paid plans are US-only at launch.';
+const CANCELLED_LINE = 'Cancelled: paid plans are US-only at launch.';
+const REFUND_NEEDED_LINE =
+  'Refund needed: no payment was found to refund automatically. Refund it in the Stripe dashboard.';
+const DISPUTED_LINE = 'Refund blocked: the payment is disputed. Handle it in the Stripe Dashboard.';
+
+type RefusedKind = 'refused_country' | 'refused_country_unpaid';
+
+const REFUND_OUTCOMES: Record<RefundResult, { line: string; stamp: RefusedKind | null }> = {
+  refunded: { line: REFUNDED_LINE, stamp: 'refused_country' },
+  no_payment: { line: REFUND_NEEDED_LINE, stamp: 'refused_country' },
+  // Neither notice would be true, and the grower has already charged back.
+  disputed: { line: DISPUTED_LINE, stamp: null },
+};
+
+const MAX_ACCOUNT_ID = 2147483647; // accounts.id is SERIAL (int4).
+
+// The account the checkout was started from, as stored by POST /checkout.
+// Null for a session made elsewhere (e.g. the Stripe Dashboard).
+function accountIdOf(session: Stripe.Checkout.Session): number | null {
+  const raw = session.metadata?.accountId;
+  if (typeof raw !== 'string' || !/^[1-9]\d{0,9}$/.test(raw)) return null;
+  const id = Number(raw);
+  return id <= MAX_ACCOUNT_ID ? id : null;
+}
+
+// Paid plans are US-only at launch. Runs before anything is granted: a
+// checkout from elsewhere is refunded (when paid) and its subscription
+// cancelled, then recorded, alerted, and stamped on the account so the
+// Subscription tab can say what happened. Returns null when the checkout is allowed.
+// Access to a subscription comes from the customer.subscription.* events; if
+// `created` already landed, the account is set back to free here, and if it
+// lands later it sees the cancelled subscription and leaves the account free.
+async function planCountryRefusal(session: Stripe.Checkout.Session, eventId: string): Promise<Apply | null> {
+  const paid = session.payment_status !== 'no_payment_required';
+  const subId = session.mode === 'subscription' ? idOf(session.subscription) : null;
+
+  let paymentIntent: string | null = null;
+  if (paid && session.mode === 'payment') {
+    paymentIntent = idOf(session.payment_intent);
+  } else if (paid) {
+    const invoiceId = idOf(session.invoice);
+    paymentIntent = invoiceId ? await invoicePaymentIntent(invoiceId) : null;
+  }
+
+  const refusal = await countryRefusalOf(session, paymentIntent);
+  if (!refusal) return null;
+  if (refusal.kind === 'card_country' && refusal.country === null) {
+    logger.warn('No card country on a paid checkout; refusing it', { eventId });
+  }
+
+  const plan = await checkoutPlanOf(session);
+  if (subId) await cancelSubscriptionNow(subId);
+  const { line: outcome, stamp } = paid
+    ? REFUND_OUTCOMES[await refundInFull(session.id, eventId, paymentIntent)]
+    : { line: CANCELLED_LINE, stamp: 'refused_country_unpaid' as const };
+  const accountId = accountIdOf(session);
+  const amount = amountOf(session.amount_total, session.currency);
+
+  return async (client, alerts) => {
+    await recordCountryCheck({ country: refusal.country, plan, kind: refusal.kind }, client);
+    if (subId) {
+      await client.query(
+        `UPDATE accounts
+            SET subscription_tier = 'free', stripe_subscription_id = NULL, subscription_period_end = NULL,
+                subscription_cancelled_at = NULL, updated_at = NOW()
+          WHERE stripe_subscription_id = $1 AND subscription_interval IS DISTINCT FROM 'lifetime'`,
+        [subId],
+      );
+    }
+    if (stamp && accountId !== null) {
+      await client.query(
+        'UPDATE accounts SET checkout_refused_at = NOW(), checkout_refused_kind = $2 WHERE id = $1',
+        [accountId, stamp],
+      );
+    }
+    alerts.push({
+      kind: 'checkout_refused_country',
+      subject: 'Checkout refused: outside the US',
+      lines: [
+        sentence([PLAN_LABELS[plan], refusal.country ?? 'country unknown', amount]),
+        outcome,
+      ],
+      link: USERS_LINK,
+    });
+  };
+}
+
 // Refunds and disputes only affect lifetime access; subscriptions follow
 // Stripe's own lifecycle. The payment intent is kept so a won dispute can
 // still find the account. Returns whether a lifetime account was revoked.
@@ -291,18 +459,27 @@ async function planEvent(event: Stripe.Event): Promise<Apply | null> {
       // Delayed methods (bank debits) complete unpaid; the async events decide.
       if (session.mode === 'subscription') {
         // 'no_payment_required' (full discounts, trials) counts too.
-        return session.payment_status === 'unpaid' ? noop : planSubscriptionStart(session);
+        if (session.payment_status === 'unpaid') return noop;
+        return (await planCountryRefusal(session, event.id)) ?? planSubscriptionStart(session);
       }
-      if (session.mode !== 'payment' || session.payment_status !== 'paid') return noop;
-      return planLifetimeGrant(session);
+      if (session.mode !== 'payment') return noop;
+      // A no-payment lifetime checkout (a 100%-off code) is still refused on
+      // its billing address. An allowed one isn't granted yet: only 'paid' is.
+      if (session.payment_status === 'no_payment_required') return (await planCountryRefusal(session, event.id)) ?? noop;
+      if (session.payment_status !== 'paid') return noop;
+      // A refused lifetime purchase must not reach planLifetimeGrant, which
+      // cancels the account's current subscription.
+      return (await planCountryRefusal(session, event.id)) ?? planLifetimeGrant(session);
     }
     case 'checkout.session.async_payment_succeeded': {
       const session = event.data.object;
-      if (session.mode === 'payment') return planLifetimeGrant(session);
-      return session.mode === 'subscription' ? planSubscriptionStart(session) : noop;
+      if (session.mode !== 'payment' && session.mode !== 'subscription') return noop;
+      const refusal = await planCountryRefusal(session, event.id);
+      if (refusal) return refusal;
+      return session.mode === 'payment' ? planLifetimeGrant(session) : planSubscriptionStart(session);
     }
     case 'checkout.session.async_payment_failed':
-      logger.warn('Stripe delayed payment failed', { sessionId: event.data.object.id });
+      logger.warn('Stripe delayed payment failed', { eventId: event.id });
       return noop;
     case 'charge.refunded': {
       const charge = event.data.object;
