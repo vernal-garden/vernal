@@ -12,7 +12,8 @@ const ENDED = new Set(['canceled', 'incomplete_expired']);
 // 'incomplete' so no half-open checkout survives the purge).
 const NO_RENEWAL = new Set([...ENDED, 'incomplete']);
 
-const PAUSE_MARKER = 'vernal_deletion_pause';
+// Set on a subscription whose renewal was stopped by a deletion request.
+export const PAUSE_MARKER = 'vernal_deletion_pause';
 
 function isMissing(err: unknown): boolean {
   return err instanceof Stripe.errors.StripeInvalidRequestError && err.code === 'resource_missing';
