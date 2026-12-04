@@ -8,6 +8,8 @@ import { getStripe } from '../lib/stripe';
 import { logger } from '../lib/logger';
 import * as mailer from '../lib/mailer';
 import * as ownerAlerts from '../lib/ownerAlerts';
+import * as checkoutCountry from '../lib/checkoutCountry';
+import { PAUSE_MARKER } from '../lib/billing';
 
 vi.mock('../lib/mailer', () => ({ sendMail: vi.fn().mockResolvedValue(undefined) }));
 const sendMailMock = vi.mocked(mailer.sendMail);
@@ -16,6 +18,12 @@ const sendMailMock = vi.mocked(mailer.sendMail);
 vi.mock('../lib/ownerAlerts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/ownerAlerts')>();
   return { ...actual, recordOwnerEvent: vi.fn(actual.recordOwnerEvent) };
+});
+
+// The real recordCountryCheck, wrapped so a test can make the apply step fail at it.
+vi.mock('../lib/checkoutCountry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/checkoutCountry')>();
+  return { ...actual, recordCountryCheck: vi.fn(actual.recordCountryCheck) };
 });
 
 const appStripe = getStripe();
@@ -33,6 +41,12 @@ const listSubs = vi.spyOn(appStripe.subscriptions, 'list');
 const retrievePi = vi.spyOn(appStripe.paymentIntents, 'retrieve');
 const listInvoicePayments = vi.spyOn(appStripe.invoicePayments, 'list');
 const createRefund = vi.spyOn(appStripe.refunds, 'create');
+const updateSub = vi.spyOn(appStripe.subscriptions, 'update');
+const retrieveCustomer = vi.spyOn(appStripe.customers, 'retrieve');
+const retrievePaymentMethod = vi.spyOn(appStripe.paymentMethods, 'retrieve');
+const retrieveInvoice = vi.spyOn(appStripe.invoices, 'retrieve');
+const finalizeInvoice = vi.spyOn(appStripe.invoices, 'finalizeInvoice');
+const voidInvoice = vi.spyOn(appStripe.invoices, 'voidInvoice');
 
 // A payment intent whose latest charge was paid by a card from `country`.
 function intent(country: string | null) {
@@ -1361,5 +1375,761 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only checkout', () => {
     await sendEvent('charge.refunded', { id: 'ch_refused', object: 'charge', refunded: true, payment_intent: 'pi_refused_life' });
     expect(await accountRow(id)).toMatchObject({ subscription_tier: 'free', stripe_lifetime_payment_intent: null });
     expect(await kinds()).toEqual([]);
+  });
+});
+
+describe.skipIf(!WEBHOOK_SECRET)('US-only renewals', () => {
+  const OWNER = 'owner-alerts@example.test';
+  const END_DATE = /(December 31, 2029|January 1, 2030)/;
+
+  beforeEach(async () => {
+    process.env.ALERT_EMAIL_TO = OWNER;
+    await pool.query('TRUNCATE owner_events, checkout_country_checks RESTART IDENTITY');
+    sendMailMock.mockClear();
+    for (const spy of [updateSub, retrieveCustomer, retrievePaymentMethod, retrieveInvoice, finalizeInvoice, voidInvoice]) {
+      spy.mockReset();
+    }
+    updateSub.mockRejectedValue(new Error('unexpected subscriptions.update'));
+    retrieveCustomer.mockRejectedValue(new Error('unexpected customers.retrieve'));
+    retrievePaymentMethod.mockRejectedValue(new Error('unexpected paymentMethods.retrieve'));
+    retrieveInvoice.mockRejectedValue(new Error('unexpected invoices.retrieve'));
+    finalizeInvoice.mockRejectedValue(new Error('unexpected invoices.finalizeInvoice'));
+    voidInvoice.mockRejectedValue(new Error('unexpected invoices.voidInvoice'));
+  });
+  afterEach(() => {
+    process.env.ALERT_EMAIL_TO = '';
+  });
+
+  function alerts(): { subject: string; text: string }[] {
+    return sendMailMock.mock.calls.filter(([m]) => m.to === OWNER).map(([m]) => m as { subject: string; text: string });
+  }
+  function mailsTo(email: string): { subject: string; text: string }[] {
+    return sendMailMock.mock.calls.filter(([m]) => m.to === email).map(([m]) => m as { subject: string; text: string });
+  }
+  // Emails go out after the response, unawaited; gives any that were queued time to land.
+  const settle = () => new Promise((r) => setTimeout(r, 60));
+
+  async function rows() {
+    const { rows } = await pool.query<{ country: string | null; plan: string; check_kind: string }>(
+      'SELECT country, plan, check_kind FROM checkout_country_checks ORDER BY id',
+    );
+    return rows.map((r) => [r.country, r.plan, r.check_kind]);
+  }
+
+  function customerAt(id: string, country: string | null, extra: Record<string, unknown> = {}) {
+    return { id, object: 'customer', address: country ? { country } : null, invoice_settings: {}, ...extra };
+  }
+
+  function card(country: string) {
+    return { id: 'pm_x', object: 'payment_method', card: { country } };
+  }
+
+  function invoiceOf(customer: string, subId: string, overrides: Record<string, unknown> = {}) {
+    return {
+      id: `in_ren_${++seq}`,
+      object: 'invoice',
+      customer,
+      billing_reason: 'subscription_cycle',
+      amount_due: 400,
+      parent: { subscription_details: { subscription: subId } },
+      ...overrides,
+    };
+  }
+
+  function liveSub(subId: string, customer: string, overrides: Record<string, unknown> = {}) {
+    return sub(subId, customer, 'active', { metadata: {}, default_payment_method: 'pm_x', ...overrides });
+  }
+
+  async function supporter(subId: string) {
+    return createAccount({ tier: 'supporter', interval: 'monthly', subId });
+  }
+
+  describe('customer.updated', () => {
+    it('ends the subscription at the period end when the address moves to CA', async () => {
+      const { customer, email } = await supporter('sub_ca');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'CA') as never);
+      retrieveSub.mockResolvedValue(liveSub('sub_ca', customer) as never);
+      updateSub.mockResolvedValue({} as never);
+      const res = await sendEvent('customer.updated', customerAt(customer, 'CA'), 'evt_ca_1');
+      expect(res.status).toBe(200);
+      expect(updateSub).toHaveBeenCalledTimes(1);
+      expect(updateSub).toHaveBeenCalledWith('sub_ca', {
+        cancel_at_period_end: true,
+        metadata: { us_only_end: 'true', us_only_event: 'evt_ca_1' },
+      });
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      await vi.waitFor(() => expect(alerts()).toHaveLength(1));
+      expect(mailsTo(email)[0].text).toMatch(END_DATE);
+      expect(mailsTo(email)[0].text).toContain('billing address');
+      expect(alerts()[0].subject).toContain('Renewal stopped: outside the US');
+      expect(alerts()[0].text).toContain('CA');
+      expect(await rows()).toEqual([['CA', 'monthly', 'address_change']]);
+    });
+
+    it('does nothing for a US address on a subscription we did not mark', async () => {
+      const { customer, email } = await supporter('sub_us');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrieveSub.mockResolvedValue(liveSub('sub_us', customer) as never);
+      expect((await sendEvent('customer.updated', customerAt(customer, 'US'))).status).toBe(200);
+      await settle();
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(alerts()).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('acts once when the event is delivered twice', async () => {
+      const { customer, email } = await supporter('sub_replay1');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'CA') as never);
+      retrieveSub.mockResolvedValue(liveSub('sub_replay1', customer) as never);
+      updateSub.mockResolvedValue({} as never);
+      const object = customerAt(customer, 'CA');
+      await sendEvent('customer.updated', object, 'evt_replay_1');
+      await sendEvent('customer.updated', object, 'evt_replay_1');
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      await settle();
+      expect(updateSub).toHaveBeenCalledTimes(1);
+      expect(mailsTo(email)).toHaveLength(1);
+      expect(alerts()).toHaveLength(1);
+      expect(await rows()).toHaveLength(1);
+    });
+
+    it('turns renewal back on when the address returns to the US with a US card', async () => {
+      const { customer, email } = await supporter('sub_back');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrieveSub.mockResolvedValue(
+        liveSub('sub_back', customer, {
+          cancel_at_period_end: true,
+          metadata: { us_only_end: 'true', us_only_event: 'evt_earlier' },
+        }) as never,
+      );
+      retrievePaymentMethod.mockResolvedValue(card('US') as never);
+      updateSub.mockResolvedValue({} as never);
+      await sendEvent('customer.updated', customerAt(customer, 'US'));
+      await settle();
+      expect(updateSub).toHaveBeenCalledTimes(1);
+      expect(updateSub).toHaveBeenCalledWith('sub_back', {
+        cancel_at_period_end: false,
+        metadata: { us_only_end: '', us_only_event: '' },
+      });
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(alerts()).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('leaves it ending when the address is back in the US but the card is not', async () => {
+      const { customer, email } = await supporter('sub_gbcard');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrieveSub.mockResolvedValue(
+        liveSub('sub_gbcard', customer, { cancel_at_period_end: true, metadata: { us_only_end: 'true' } }) as never,
+      );
+      retrievePaymentMethod.mockResolvedValue(card('GB') as never);
+      await sendEvent('customer.updated', customerAt(customer, 'US'));
+      await settle();
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('leaves a cancellation the customer chose alone on a US address', async () => {
+      const { customer } = await supporter('sub_chosen');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrieveSub.mockResolvedValue(liveSub('sub_chosen', customer, { cancel_at_period_end: true }) as never);
+      await sendEvent('customer.updated', customerAt(customer, 'US'));
+      await settle();
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(retrievePaymentMethod).not.toHaveBeenCalled();
+    });
+
+    it('does not touch a subscription already ending for another reason when the address leaves the US', async () => {
+      const { customer, email } = await supporter('sub_chosen2');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'CA') as never);
+      retrieveSub.mockResolvedValue(liveSub('sub_chosen2', customer, { cancel_at_period_end: true }) as never);
+      await sendEvent('customer.updated', customerAt(customer, 'CA'));
+      await settle();
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('does not re-enable renewal that an account deletion stopped', async () => {
+      const { customer } = await supporter('sub_pause');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrieveSub.mockResolvedValue(
+        liveSub('sub_pause', customer, {
+          cancel_at_period_end: true,
+          metadata: { us_only_end: 'true', [PAUSE_MARKER]: '1' },
+        }) as never,
+      );
+      retrievePaymentMethod.mockResolvedValue(card('US') as never);
+      await sendEvent('customer.updated', customerAt(customer, 'US'));
+      await settle();
+      expect(updateSub).not.toHaveBeenCalled();
+    });
+
+    it('does not re-enable renewal while the account is scheduled for deletion', async () => {
+      const { id, customer } = await supporter('sub_delsched');
+      await pool.query('UPDATE accounts SET deletion_scheduled_at = NOW() WHERE id = $1', [id]);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrieveSub.mockResolvedValue(
+        liveSub('sub_delsched', customer, {
+          cancel_at_period_end: true,
+          cancel_at: 1893456000,
+          metadata: { us_only_end: 'true', us_only_event: 'evt_earlier' },
+        }) as never,
+      );
+      retrievePaymentMethod.mockResolvedValue(card('US') as never);
+      await sendEvent('customer.updated', customerAt(customer, 'US'));
+      await settle();
+      expect(updateSub).not.toHaveBeenCalled();
+    });
+
+    it('leaves a subscription with a scheduled cancel_at alone when the address moves to CA', async () => {
+      const { customer, email } = await supporter('sub_cancelat');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'CA') as never);
+      retrieveSub.mockResolvedValue(liveSub('sub_cancelat', customer, { cancel_at: 1900000000 }) as never);
+      await sendEvent('customer.updated', customerAt(customer, 'CA'));
+      await settle();
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(alerts()).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('never un-ends a scheduled cancel_at, even one carrying our mark', async () => {
+      const { customer } = await supporter('sub_cancelat_mark');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrieveSub.mockResolvedValue(
+        liveSub('sub_cancelat_mark', customer, {
+          cancel_at: 1900000000,
+          metadata: { us_only_end: 'true', us_only_event: 'evt_old' },
+        }) as never,
+      );
+      retrievePaymentMethod.mockResolvedValue(card('US') as never);
+      await sendEvent('customer.updated', customerAt(customer, 'US'));
+      await settle();
+      expect(updateSub).not.toHaveBeenCalled();
+    });
+
+    it('clears a stale mark on a subscription that is renewing, with no email or row', async () => {
+      const { customer, email } = await supporter('sub_stale');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrieveSub.mockResolvedValue(
+        liveSub('sub_stale', customer, { metadata: { us_only_end: 'true', us_only_event: 'evt_old' } }) as never,
+      );
+      updateSub.mockResolvedValue({} as never);
+      await sendEvent('customer.updated', customerAt(customer, 'US'));
+      await settle();
+      expect(updateSub).toHaveBeenCalledTimes(1);
+      expect(updateSub).toHaveBeenCalledWith('sub_stale', { metadata: { us_only_end: '', us_only_event: '' } });
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('never touches a lifetime account', async () => {
+      const { customer, email } = await createAccount({ tier: 'supporter', interval: 'lifetime' });
+      expect((await sendEvent('customer.updated', customerAt(customer, 'CA'))).status).toBe(200);
+      await settle();
+      expect(retrieveSub).not.toHaveBeenCalled();
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('carries on to the row and email when the same event is retried after a failed transaction', async () => {
+      const { customer, email } = await supporter('sub_retry');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'CA') as never);
+      retrieveSub.mockResolvedValueOnce(liveSub('sub_retry', customer) as never);
+      updateSub.mockResolvedValue({} as never);
+      vi.mocked(checkoutCountry.recordCountryCheck).mockRejectedValueOnce(new Error('insert failed'));
+      const object = customerAt(customer, 'CA');
+      expect((await sendEvent('customer.updated', object, 'evt_retry_1')).status).toBe(500);
+      await settle();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+      expect(updateSub).toHaveBeenCalledTimes(1);
+
+      // Stripe now shows the subscription ending with this event's mark.
+      retrieveSub.mockResolvedValue(
+        liveSub('sub_retry', customer, {
+          cancel_at_period_end: true,
+          metadata: { us_only_end: 'true', us_only_event: 'evt_retry_1' },
+        }) as never,
+      );
+      expect((await sendEvent('customer.updated', object, 'evt_retry_1')).status).toBe(200);
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      expect(updateSub).toHaveBeenCalledTimes(1);
+      expect(await rows()).toEqual([['CA', 'monthly', 'address_change']]);
+    });
+  });
+
+  describe('customer.subscription.updated carrying our mark', () => {
+    const MARK = { us_only_end: 'true', us_only_event: 'evt_earlier' };
+    const endedByUs = (subId: string, customer: string, overrides: Record<string, unknown> = {}) =>
+      liveSub(subId, customer, { cancel_at_period_end: true, metadata: MARK, ...overrides });
+    const UNDONE = { cancel_at_period_end: false, metadata: { us_only_end: '', us_only_event: '' } };
+
+    async function expectNothingElse(email: string) {
+      await settle();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(alerts()).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    }
+
+    it('customer.updated turns renewal back on from the customer default card when the subscription has none', async () => {
+      const { customer, email } = await supporter('sub_cu_default');
+      retrieveCustomer.mockResolvedValue(
+        customerAt(customer, 'US', { invoice_settings: { default_payment_method: 'pm_new' } }) as never,
+      );
+      retrieveSub.mockResolvedValue(endedByUs('sub_cu_default', customer, { default_payment_method: null }) as never);
+      retrievePaymentMethod.mockResolvedValue(card('US') as never);
+      updateSub.mockResolvedValue({} as never);
+      await sendEvent('customer.updated', customerAt(customer, 'US'));
+      await settle();
+      expect(retrievePaymentMethod).toHaveBeenCalledWith('pm_new');
+      expect(updateSub).toHaveBeenCalledTimes(1);
+      expect(updateSub).toHaveBeenCalledWith('sub_cu_default', UNDONE);
+      await expectNothingElse(email);
+    });
+
+    it('turns renewal back on when its own US card is on a US address, and still applies the update', async () => {
+      const { id, customer, email } = await createAccount({ tier: 'supporter', interval: 'annual', subId: 'sub_su_undo' });
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      // The undo reads the ended subscription; planSubscription then reads it renewing.
+      retrieveSub
+        .mockResolvedValueOnce(endedByUs('sub_su_undo', customer) as never)
+        .mockResolvedValue(liveSub('sub_su_undo', customer) as never);
+      retrievePaymentMethod.mockResolvedValue(card('US') as never);
+      updateSub.mockResolvedValue({} as never);
+      const res = await sendEvent('customer.subscription.updated', endedByUs('sub_su_undo', customer));
+      expect(res.status).toBe(200);
+      expect(updateSub).toHaveBeenCalledTimes(1);
+      expect(updateSub).toHaveBeenCalledWith('sub_su_undo', UNDONE);
+      expect(retrieveSub).toHaveBeenCalledTimes(2);
+      expect(await accountRow(id)).toMatchObject({
+        subscription_tier: 'supporter',
+        subscription_interval: 'monthly',
+        stripe_subscription_id: 'sub_su_undo',
+      });
+      await expectNothingElse(email);
+    });
+
+    it('leaves it ending when the subscription card is GB', async () => {
+      const { id, customer, email } = await supporter('sub_su_gb');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrieveSub.mockResolvedValue(endedByUs('sub_su_gb', customer) as never);
+      retrievePaymentMethod.mockResolvedValue(card('GB') as never);
+      expect((await sendEvent('customer.subscription.updated', endedByUs('sub_su_gb', customer))).status).toBe(200);
+      expect(updateSub).not.toHaveBeenCalled();
+      expect((await accountRow(id)).stripe_subscription_id).toBe('sub_su_gb');
+      await expectNothingElse(email);
+    });
+
+    it('leaves it ending when the address is CA', async () => {
+      const { customer, email } = await supporter('sub_su_ca');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'CA') as never);
+      retrieveSub.mockResolvedValue(endedByUs('sub_su_ca', customer) as never);
+      expect((await sendEvent('customer.subscription.updated', endedByUs('sub_su_ca', customer))).status).toBe(200);
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(retrievePaymentMethod).not.toHaveBeenCalled();
+      await expectNothingElse(email);
+    });
+
+    it('leaves it ending when it is paused for account deletion', async () => {
+      const { customer, email } = await supporter('sub_su_pause');
+      const paused = endedByUs('sub_su_pause', customer, { metadata: { ...MARK, [PAUSE_MARKER]: '1' } });
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrieveSub.mockResolvedValue(paused as never);
+      retrievePaymentMethod.mockResolvedValue(card('US') as never);
+      expect((await sendEvent('customer.subscription.updated', paused)).status).toBe(200);
+      expect(updateSub).not.toHaveBeenCalled();
+      await expectNothingElse(email);
+    });
+
+    it('does nothing when it is not the account stored subscription', async () => {
+      const { customer } = await supporter('sub_su_stored');
+      retrieveSub.mockResolvedValue(endedByUs('sub_su_other', customer) as never);
+      expect((await sendEvent('customer.subscription.updated', endedByUs('sub_su_other', customer))).status).toBe(200);
+      expect(retrieveCustomer).not.toHaveBeenCalled();
+      expect(updateSub).not.toHaveBeenCalled();
+    });
+
+    it('costs nothing extra without our mark', async () => {
+      const { id, customer } = await supporter('sub_su_plain');
+      retrieveSub.mockResolvedValue(liveSub('sub_su_plain', customer) as never);
+      expect((await sendEvent('customer.subscription.updated', liveSub('sub_su_plain', customer))).status).toBe(200);
+      expect(retrieveSub).toHaveBeenCalledTimes(1);
+      expect(retrieveCustomer).not.toHaveBeenCalled();
+      expect(retrievePaymentMethod).not.toHaveBeenCalled();
+      expect(updateSub).not.toHaveBeenCalled();
+      expect((await accountRow(id)).stripe_subscription_id).toBe('sub_su_plain');
+    });
+
+    it('acts once when delivered twice, and again once Stripe shows the mark cleared', async () => {
+      const { customer, email } = await supporter('sub_su_twice');
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      // Always ended: only the event-id check can stop the second delivery.
+      retrieveSub.mockResolvedValue(endedByUs('sub_su_twice', customer) as never);
+      retrievePaymentMethod.mockResolvedValue(card('US') as never);
+      updateSub.mockResolvedValue({} as never);
+      const object = endedByUs('sub_su_twice', customer);
+      await sendEvent('customer.subscription.updated', object, 'evt_su_twice');
+      await sendEvent('customer.subscription.updated', object, 'evt_su_twice');
+      expect(updateSub).toHaveBeenCalledTimes(1);
+      // A new event still carrying the old payload reads the live, cleared state.
+      retrieveSub.mockResolvedValue(liveSub('sub_su_twice', customer) as never);
+      await sendEvent('customer.subscription.updated', object, 'evt_su_twice_b');
+      expect(updateSub).toHaveBeenCalledTimes(1);
+      await expectNothingElse(email);
+    });
+  });
+
+  describe('invoice.upcoming', () => {
+    it('ends the subscription for a GB card on a US address, recording a renewal row', async () => {
+      const { customer, email } = await supporter('sub_up_gb');
+      retrieveSub.mockResolvedValue(liveSub('sub_up_gb', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrievePaymentMethod.mockResolvedValue(card('GB') as never);
+      updateSub.mockResolvedValue({} as never);
+      await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_gb'), 'evt_up_1');
+      expect(updateSub).toHaveBeenCalledWith('sub_up_gb', {
+        cancel_at_period_end: true,
+        metadata: { us_only_end: 'true', us_only_event: 'evt_up_1' },
+      });
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      expect(mailsTo(email)[0].text).toContain('The card on your subscription was issued outside the US');
+      expect(mailsTo(email)[0].text).toMatch(END_DATE);
+      await vi.waitFor(() => expect(alerts()).toHaveLength(1));
+      expect(await rows()).toEqual([['GB', 'monthly', 'renewal']]);
+    });
+
+    it('uses the could-not-confirm wording when the renewal card has no known country', async () => {
+      const { customer, email } = await supporter('sub_up_nocard');
+      retrieveSub.mockResolvedValue(liveSub('sub_up_nocard', customer, { default_payment_method: null }) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      updateSub.mockResolvedValue({} as never);
+      await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_nocard'));
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      expect(retrievePaymentMethod).not.toHaveBeenCalled();
+      expect(mailsTo(email)[0].text).toContain(
+        "We couldn't confirm that the card on your subscription was issued in the US",
+      );
+      expect(mailsTo(email)[0].text).not.toContain('issued outside the US');
+      expect(mailsTo(email)[0].text).toMatch(END_DATE);
+      expect(await rows()).toEqual([[null, 'monthly', 'renewal']]);
+    });
+
+    it("falls back to the customer's default card when the subscription's is gone", async () => {
+      const { customer, email } = await supporter('sub_up_fallback');
+      retrieveSub.mockResolvedValue(liveSub('sub_up_fallback', customer) as never);
+      retrieveCustomer.mockResolvedValue(
+        customerAt(customer, 'US', { invoice_settings: { default_payment_method: 'pm_cus' } }) as never,
+      );
+      retrievePaymentMethod.mockImplementation((async (id: string) => {
+        if (id === 'pm_cus') return { id, object: 'payment_method', card: { country: 'US' } };
+        throw new Stripe.errors.StripeInvalidRequestError({
+          type: 'invalid_request_error',
+          code: 'resource_missing',
+          message: 'No such PaymentMethod',
+        } as never);
+      }) as never);
+      await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_fallback'));
+      await settle();
+      expect(retrievePaymentMethod).toHaveBeenCalledWith('pm_x');
+      expect(retrievePaymentMethod).toHaveBeenCalledWith('pm_cus');
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('uses the could-not-confirm wording when both default cards are gone', async () => {
+      const { customer, email } = await supporter('sub_up_bothgone');
+      retrieveSub.mockResolvedValue(liveSub('sub_up_bothgone', customer) as never);
+      retrieveCustomer.mockResolvedValue(
+        customerAt(customer, 'US', { invoice_settings: { default_payment_method: 'pm_cus' } }) as never,
+      );
+      retrievePaymentMethod.mockRejectedValue(
+        new Stripe.errors.StripeInvalidRequestError({
+          type: 'invalid_request_error',
+          code: 'resource_missing',
+          message: 'No such PaymentMethod',
+        } as never),
+      );
+      updateSub.mockResolvedValue({} as never);
+      await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_bothgone'));
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      expect(retrievePaymentMethod).toHaveBeenCalledTimes(2);
+      expect(mailsTo(email)[0].text).toContain("We couldn't confirm that the card");
+      expect(await rows()).toEqual([[null, 'monthly', 'renewal']]);
+    });
+
+    it('leaves a subscription with a scheduled cancel_at alone', async () => {
+      const { customer, email } = await supporter('sub_up_cancelat');
+      retrieveSub.mockResolvedValue(liveSub('sub_up_cancelat', customer, { cancel_at: 1900000000 }) as never);
+      await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_cancelat'));
+      await settle();
+      expect(retrieveCustomer).not.toHaveBeenCalled();
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+    });
+
+    it('judges a failing address first and uses the address wording', async () => {
+      const { customer, email } = await supporter('sub_up_addr');
+      retrieveSub.mockResolvedValue(liveSub('sub_up_addr', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'DE') as never);
+      updateSub.mockResolvedValue({} as never);
+      await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_addr'));
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      expect(mailsTo(email)[0].text).toContain('billing address');
+      expect(retrievePaymentMethod).not.toHaveBeenCalled();
+      expect(await rows()).toEqual([['DE', 'monthly', 'renewal']]);
+    });
+
+    it('judges a renewal that charges nothing on its address alone', async () => {
+      const { customer, email } = await supporter('sub_up_zero');
+      retrieveSub.mockResolvedValue(liveSub('sub_up_zero', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_zero', { amount_due: 0 }));
+      await settle();
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(retrievePaymentMethod).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+    });
+
+    it('does nothing for a US address and a US card', async () => {
+      const { customer, email } = await supporter('sub_up_ok');
+      retrieveSub.mockResolvedValue(liveSub('sub_up_ok', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrievePaymentMethod.mockResolvedValue(card('US') as never);
+      await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_ok'));
+      await settle();
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('acts once when the event is delivered twice', async () => {
+      const { customer, email } = await supporter('sub_up_replay');
+      retrieveSub.mockResolvedValue(liveSub('sub_up_replay', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrievePaymentMethod.mockResolvedValue(card('GB') as never);
+      updateSub.mockResolvedValue({} as never);
+      const object = invoiceOf(customer, 'sub_up_replay');
+      await sendEvent('invoice.upcoming', object, 'evt_up_replay');
+      await sendEvent('invoice.upcoming', object, 'evt_up_replay');
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      await settle();
+      expect(updateSub).toHaveBeenCalledTimes(1);
+      expect(mailsTo(email)).toHaveLength(1);
+      expect(alerts()).toHaveLength(1);
+      expect(await rows()).toHaveLength(1);
+    });
+
+    it('never touches a lifetime account', async () => {
+      const { customer } = await createAccount({ tier: 'supporter', interval: 'lifetime' });
+      retrieveSub.mockResolvedValue(liveSub('sub_up_life', customer) as never);
+      await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_life'));
+      await settle();
+      expect(updateSub).not.toHaveBeenCalled();
+      expect(await rows()).toEqual([]);
+    });
+  });
+
+  describe('invoice.created (the backstop)', () => {
+    const CANCEL_ARGS = (eventId: string, country: string) => ({
+      prorate: false,
+      invoice_now: false,
+      cancellation_details: { comment: `us_only_cancel:${eventId}:${country}` },
+    });
+
+    it('cancels, finalizes and voids a draft renewal invoice, moves the account to free and tells everyone', async () => {
+      const { id, customer, email } = await supporter('sub_bs_draft');
+      retrieveSub.mockResolvedValue(liveSub('sub_bs_draft', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'FR') as never);
+      cancelSub.mockResolvedValue({} as never);
+      const invoice = invoiceOf(customer, 'sub_bs_draft', { amount_due: 0 });
+      retrieveInvoice.mockResolvedValue({ id: invoice.id, status: 'draft' } as never);
+      finalizeInvoice.mockResolvedValue({ id: invoice.id, status: 'open' } as never);
+      voidInvoice.mockResolvedValue({ id: invoice.id, status: 'void' } as never);
+      await sendEvent('invoice.created', invoice, 'evt_bs_1');
+      expect(cancelSub).toHaveBeenCalledWith('sub_bs_draft', CANCEL_ARGS('evt_bs_1', 'FR'));
+      expect(finalizeInvoice).toHaveBeenCalledWith(invoice.id, { auto_advance: false });
+      expect(voidInvoice).toHaveBeenCalledWith(invoice.id);
+      expect(await accountRow(id)).toMatchObject({ subscription_tier: 'free', stripe_subscription_id: null });
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      expect(mailsTo(email)[0].text).toContain('Nothing was charged');
+      await vi.waitFor(() => expect(alerts()).toHaveLength(1));
+      expect(alerts()[0].subject).toContain('Renewal cancelled: outside the US');
+      expect(alerts()[0].text).toContain('voided');
+      expect(await rows()).toEqual([['FR', 'monthly', 'renewal']]);
+    });
+
+    it('voids an open renewal invoice without finalizing it', async () => {
+      const { customer, email } = await supporter('sub_bs_open');
+      retrieveSub.mockResolvedValue(liveSub('sub_bs_open', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'FR') as never);
+      cancelSub.mockResolvedValue({} as never);
+      const invoice = invoiceOf(customer, 'sub_bs_open');
+      retrieveInvoice.mockResolvedValue({ id: invoice.id, status: 'open' } as never);
+      voidInvoice.mockResolvedValue({ id: invoice.id, status: 'void' } as never);
+      await sendEvent('invoice.created', invoice);
+      expect(finalizeInvoice).not.toHaveBeenCalled();
+      expect(voidInvoice).toHaveBeenCalledWith(invoice.id);
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+    });
+
+    it('counts a draft that finalizes straight to paid with nothing charged as nothing due, and emails', async () => {
+      const { customer, email } = await supporter('sub_bs_zero');
+      retrieveSub.mockResolvedValue(liveSub('sub_bs_zero', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'FR') as never);
+      cancelSub.mockResolvedValue({} as never);
+      const invoice = invoiceOf(customer, 'sub_bs_zero', { amount_due: 0 });
+      retrieveInvoice.mockResolvedValue({ id: invoice.id, status: 'draft' } as never);
+      finalizeInvoice.mockResolvedValue({ id: invoice.id, status: 'paid', amount_paid: 0, total: 0 } as never);
+      await sendEvent('invoice.created', invoice);
+      expect(voidInvoice).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      await vi.waitFor(() => expect(alerts()).toHaveLength(1));
+      expect(alerts()[0].text).toContain('for nothing');
+    });
+
+    it('sends no customer email when the invoice was already paid, but still records, frees and alerts', async () => {
+      const { id, customer, email } = await supporter('sub_bs_paid');
+      retrieveSub.mockResolvedValue(liveSub('sub_bs_paid', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'FR') as never);
+      cancelSub.mockResolvedValue({} as never);
+      const invoice = invoiceOf(customer, 'sub_bs_paid');
+      retrieveInvoice.mockResolvedValue({ id: invoice.id, status: 'paid', amount_paid: 400 } as never);
+      await sendEvent('invoice.created', invoice);
+      await vi.waitFor(() => expect(alerts()).toHaveLength(1));
+      await settle();
+      expect(alerts()[0].text).toContain('Refund it');
+      expect(finalizeInvoice).not.toHaveBeenCalled();
+      expect(voidInvoice).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(await accountRow(id)).toMatchObject({ subscription_tier: 'free', stripe_subscription_id: null });
+      expect(await rows()).toEqual([['FR', 'monthly', 'renewal']]);
+    });
+
+    it('treats a draft paid from the credit balance as paid: no customer email, alert asks to credit it back', async () => {
+      const { customer, email } = await supporter('sub_bs_credit');
+      retrieveSub.mockResolvedValue(liveSub('sub_bs_credit', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'FR') as never);
+      cancelSub.mockResolvedValue({} as never);
+      const invoice = invoiceOf(customer, 'sub_bs_credit', { amount_due: 0 });
+      retrieveInvoice.mockResolvedValue({ id: invoice.id, status: 'draft' } as never);
+      finalizeInvoice.mockResolvedValue({ id: invoice.id, status: 'paid', amount_paid: 0, total: 400 } as never);
+      await sendEvent('invoice.created', invoice);
+      await vi.waitFor(() => expect(alerts()).toHaveLength(1));
+      await settle();
+      expect(voidInvoice).not.toHaveBeenCalled();
+      expect(alerts()[0].text).toContain('credit it back');
+      expect(alerts()[0].text).not.toContain('for nothing');
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(await rows()).toEqual([['FR', 'monthly', 'renewal']]);
+    });
+
+    it('counts the cancellation of a Supporter subscription once', async () => {
+      const { customer } = await supporter('sub_bs_count');
+      retrieveSub.mockResolvedValue(liveSub('sub_bs_count', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'FR') as never);
+      cancelSub.mockResolvedValue({} as never);
+      const invoice = invoiceOf(customer, 'sub_bs_count');
+      retrieveInvoice.mockResolvedValue({ id: invoice.id, status: 'open' } as never);
+      voidInvoice.mockResolvedValue({ id: invoice.id, status: 'void' } as never);
+      await sendEvent('invoice.created', invoice);
+      const kinds = await pool.query<{ kind: string }>('SELECT kind FROM owner_events ORDER BY id');
+      expect(kinds.rows.map((r) => r.kind)).toEqual(['subscription_cancelled']);
+
+      // Stripe's later `deleted` event finds the account already free and counts nothing more.
+      retrieveSub.mockResolvedValue(sub('sub_bs_count', customer, 'canceled') as never);
+      listSubs.mockResolvedValue({ data: [] } as never);
+      await sendEvent('customer.subscription.deleted', sub('sub_bs_count', customer, 'canceled'));
+      const after = await pool.query<{ kind: string }>('SELECT kind FROM owner_events ORDER BY id');
+      expect(after.rows.map((r) => r.kind)).toEqual(['subscription_cancelled']);
+    });
+
+    it('does nothing for an invoice that is not a renewal', async () => {
+      const { id, customer, email } = await supporter('sub_bs_other');
+      const res = await sendEvent('invoice.created', invoiceOf(customer, 'sub_bs_other', { billing_reason: 'subscription_create' }));
+      expect(res.status).toBe(200);
+      await settle();
+      expect(retrieveSub).not.toHaveBeenCalled();
+      expect(cancelSub).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+      expect((await accountRow(id)).subscription_tier).toBe('supporter');
+    });
+
+    it('does nothing for a renewal with a US address and card', async () => {
+      const { id, customer, email } = await supporter('sub_bs_us');
+      retrieveSub.mockResolvedValue(liveSub('sub_bs_us', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'US') as never);
+      retrievePaymentMethod.mockResolvedValue(card('US') as never);
+      await sendEvent('invoice.created', invoiceOf(customer, 'sub_bs_us'));
+      await settle();
+      expect(cancelSub).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect((await accountRow(id)).subscription_tier).toBe('supporter');
+    });
+
+    it('acts once when the event is delivered twice', async () => {
+      const { customer, email } = await supporter('sub_bs_replay');
+      retrieveSub.mockResolvedValue(liveSub('sub_bs_replay', customer) as never);
+      retrieveCustomer.mockResolvedValue(customerAt(customer, 'FR') as never);
+      cancelSub.mockResolvedValue({} as never);
+      const invoice = invoiceOf(customer, 'sub_bs_replay');
+      retrieveInvoice.mockResolvedValue({ id: invoice.id, status: 'open' } as never);
+      voidInvoice.mockResolvedValue({ id: invoice.id, status: 'void' } as never);
+      await sendEvent('invoice.created', invoice, 'evt_bs_replay');
+      await sendEvent('invoice.created', invoice, 'evt_bs_replay');
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      await settle();
+      expect(cancelSub).toHaveBeenCalledTimes(1);
+      expect(voidInvoice).toHaveBeenCalledTimes(1);
+      expect(mailsTo(email)).toHaveLength(1);
+      expect(alerts()).toHaveLength(1);
+      expect(await rows()).toHaveLength(1);
+    });
+
+    it('carries on without re-checking the country when its own cancellation is retried', async () => {
+      const { id, customer, email } = await supporter('sub_bs_retry');
+      const invoice = invoiceOf(customer, 'sub_bs_retry');
+      // The first attempt cancelled in Stripe; the transaction then failed.
+      retrieveSub.mockResolvedValue(
+        sub('sub_bs_retry', customer, 'canceled', {
+          cancellation_details: { comment: 'us_only_cancel:evt_bs_retry:FR' },
+        }) as never,
+      );
+      retrieveInvoice.mockResolvedValue({ id: invoice.id, status: 'void' } as never);
+      expect((await sendEvent('invoice.created', invoice, 'evt_bs_retry')).status).toBe(200);
+      expect(cancelSub).not.toHaveBeenCalled();
+      expect(retrieveCustomer).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
+      expect(await rows()).toEqual([['FR', 'monthly', 'renewal']]);
+      expect(await accountRow(id)).toMatchObject({ subscription_tier: 'free', stripe_subscription_id: null });
+    });
+
+    it('leaves a subscription cancelled by something else alone', async () => {
+      const { customer, email } = await supporter('sub_bs_gone');
+      retrieveSub.mockResolvedValue(
+        sub('sub_bs_gone', customer, 'canceled', { cancellation_details: { comment: 'us_only_cancel:evt_other:FR' } }) as never,
+      );
+      await sendEvent('invoice.created', invoiceOf(customer, 'sub_bs_gone'), 'evt_bs_gone');
+      await settle();
+      expect(cancelSub).not.toHaveBeenCalled();
+      expect(mailsTo(email)).toHaveLength(0);
+      expect(await rows()).toEqual([]);
+    });
+
+    it('never touches a lifetime account', async () => {
+      const { id, customer } = await createAccount({ tier: 'supporter', interval: 'lifetime' });
+      retrieveSub.mockResolvedValue(liveSub('sub_bs_life', customer) as never);
+      await sendEvent('invoice.created', invoiceOf(customer, 'sub_bs_life'));
+      await settle();
+      expect(cancelSub).not.toHaveBeenCalled();
+      expect(await rows()).toEqual([]);
+      expect(await accountRow(id)).toMatchObject({ subscription_tier: 'supporter', subscription_interval: 'lifetime' });
+    });
   });
 });

@@ -4,9 +4,11 @@ import Stripe from 'stripe';
 import { db } from '../lib/db';
 import { getStripe } from '../lib/stripe';
 import { logger } from '../lib/logger';
-import { cancelSubscriptionNow, retrieveSubscription } from '../lib/billing';
+import { PAUSE_MARKER, cancelSubscriptionNow, retrieveSubscription } from '../lib/billing';
 import { formatUsd, recordOwnerEvent, sendOwnerAlert } from '../lib/ownerAlerts';
 import { checkoutAllowed, recordCountryCheck, type CheckKind, type CheckoutPlan } from '../lib/checkoutCountry';
+import { sendMail } from '../lib/mailer';
+import { buildRenewalCancelledEmail, buildRenewalEndingEmail, type RenewalEmail } from '../lib/renewalEmails';
 
 // POST /api/webhooks/stripe — mounted directly in src/index.ts so it can use
 // express.raw() ahead of the global express.json() middleware.
@@ -14,11 +16,23 @@ import { checkoutAllowed, recordCountryCheck, type CheckKind, type CheckoutPlan 
 // Each event is applied exactly once. Stripe calls happen first (planEvent),
 // then one transaction records the event id and applies the change. Any
 // failure rolls both back and returns 500, so Stripe's retry runs it again.
-// Owner alerts an apply step queues are sent only once it has committed.
+// Owner alerts and customer emails an apply step queues are sent only once it
+// has committed.
 
 type OwnerAlert = Parameters<typeof sendOwnerAlert>[0];
-type Apply = (client: PoolClient, alerts: OwnerAlert[]) => Promise<void>;
+// `kind` names the email in logs, which never hold the address.
+type CustomerMail = RenewalEmail & { to: string; kind: string };
+type Apply = (client: PoolClient, alerts: OwnerAlert[], mails: CustomerMail[]) => Promise<void>;
 const noop: Apply = async () => {};
+
+// Never throws: the change the email reports has already committed.
+async function sendCustomerMail({ kind, ...mail }: CustomerMail): Promise<void> {
+  try {
+    await sendMail(mail);
+  } catch (err) {
+    logger.warn('Customer email failed', { kind, errName: err instanceof Error ? err.name : null });
+  }
+}
 
 const USERS_LINK = { label: 'Open users', path: '/admin/users' };
 const REVOKED = 'Lifetime access was revoked automatically.';
@@ -385,6 +399,424 @@ async function planCountryRefusal(session: Stripe.Checkout.Session, eventId: str
   };
 }
 
+// Renewals are US-only too (Phase 73's rule, applied to subscriptions that
+// already exist). Three checks, each on live Stripe state:
+//   1. customer.updated: a billing address now outside the US sets the
+//      subscription to end at the period's end (marked us_only_end), and a
+//      US address with a US card later clears our mark again;
+//   2. invoice.upcoming: the address or the renewal card outside the US ends
+//      it the same way;
+//   3. invoice.created for a renewal: the backstop, cancelling now and
+//      removing the renewal invoice before it is charged.
+// Lifetime accounts and subscriptions that aren't active or trialing are never touched.
+
+const US_ONLY_END = 'us_only_end';
+// The event that set the mark. A retry of that event (its transaction failed
+// after Stripe was updated) carries on to the apply step; any other event
+// leaves an already-ending subscription alone.
+const US_ONLY_EVENT = 'us_only_event';
+// Step 3 cancels instead; the cancellation comment plays the same part.
+const US_ONLY_CANCEL_PREFIX = 'us_only_cancel:';
+
+const ENDING_LINE = "Set to end at the period's end: paid plans are US-only at launch.";
+
+type RenewalAccount = {
+  id: number;
+  email: string;
+  time_zone: string;
+  subscription_interval: string | null;
+  stripe_subscription_id: string | null;
+  deletion_scheduled_at: Date | null;
+};
+
+// Null when the customer has no account here or the account is lifetime.
+async function renewalAccountOf(customerId: string): Promise<RenewalAccount | null> {
+  const { rows } = await db.query<RenewalAccount>(
+    `SELECT id, email, time_zone, subscription_interval, stripe_subscription_id, deletion_scheduled_at
+       FROM accounts WHERE stripe_customer_id = $1`,
+    [customerId],
+  );
+  const account = rows[0];
+  return account && account.subscription_interval !== 'lifetime' ? account : null;
+}
+
+// Null when Stripe no longer has the customer or it was deleted.
+async function liveCustomer(customerId: string): Promise<Stripe.Customer | null> {
+  try {
+    const customer = await getStripe().customers.retrieve(customerId);
+    return customer.deleted ? null : customer;
+  } catch (err) {
+    if (stripeErrorCode(err) === 'resource_missing') return null;
+    throw err;
+  }
+}
+
+// The issuing country of a payment method's card; null when it isn't a card
+// or Stripe doesn't report its country. Undefined when Stripe no longer has it.
+async function cardCountryOfMethod(methodId: string): Promise<string | null | undefined> {
+  try {
+    const method = await getStripe().paymentMethods.retrieve(methodId);
+    return method.card?.country ?? null;
+  } catch (err) {
+    if (stripeErrorCode(err) === 'resource_missing') return undefined;
+    throw err;
+  }
+}
+
+// The issuing country of the card the renewal would charge: the
+// subscription's default payment method, else (also when Stripe no longer has
+// that one) the customer's. Null when there is none, it isn't a card, or
+// Stripe doesn't report its country.
+async function renewalCardCountry(sub: Stripe.Subscription, customer: Stripe.Customer): Promise<string | null> {
+  const subMethod = idOf(sub.default_payment_method);
+  const customerMethod = idOf(customer.invoice_settings?.default_payment_method);
+  if (subMethod) {
+    const country = await cardCountryOfMethod(subMethod);
+    if (country !== undefined || !customerMethod || customerMethod === subMethod) return country ?? null;
+  }
+  return customerMethod ? ((await cardCountryOfMethod(customerMethod)) ?? null) : null;
+}
+
+// The address is checked first, so it wins when both fail; the refusal's
+// country is the failing one (null = unknown, which isn't allowed). A renewal
+// that charges nothing is judged on its address alone, as at checkout.
+type RenewalRefusal = { country: string | null; source: 'address' | 'card' };
+
+async function renewalRefusalOf(
+  customer: Stripe.Customer,
+  sub: Stripe.Subscription,
+  checkCard: boolean,
+): Promise<RenewalRefusal | null> {
+  const address = customer.address?.country ?? null;
+  if (!checkoutAllowed(address)) return { country: address, source: 'address' };
+  if (!checkCard) return null;
+  const card = await renewalCardCountry(sub, customer);
+  return checkoutAllowed(card) ? null : { country: card, source: 'card' };
+}
+
+// Set to end, by anyone: at the period's end, or on a scheduled date.
+function isEnding(sub: Stripe.Subscription): boolean {
+  return sub.cancel_at_period_end || sub.cancel_at !== null;
+}
+
+// Our own ending carries our mark and is at the period's end (Stripe also
+// fills in cancel_at then). A cancel_at without cancel_at_period_end is never ours.
+function isOurEnding(sub: Stripe.Subscription): boolean {
+  return sub.cancel_at_period_end && sub.metadata?.[US_ONLY_END] === 'true';
+}
+
+// Our mark on a subscription that is renewing again (the customer turned
+// renewal back on, or a correction raced). Cleared, so a stale mark can't
+// later let Step 1b undo a cancellation the customer chooses themselves.
+async function clearStaleMark(sub: Stripe.Subscription): Promise<void> {
+  if (isEnding(sub)) return;
+  if (!sub.metadata?.[US_ONLY_END] && !sub.metadata?.[US_ONLY_EVENT]) return;
+  // An empty string unsets a Stripe metadata key.
+  await getStripe().subscriptions.update(sub.id, { metadata: { [US_ONLY_END]: '', [US_ONLY_EVENT]: '' } });
+}
+
+// Already ending, but by our own earlier attempt at this same event (its
+// transaction failed after Stripe was updated).
+function isOurRetry(sub: Stripe.Subscription, eventId: string): boolean {
+  return sub.cancel_at_period_end && sub.metadata?.[US_ONLY_EVENT] === eventId;
+}
+
+function renewalPlanOf(sub: Stripe.Subscription, account: RenewalAccount): CheckoutPlan {
+  const interval = sub.items.data[0]?.price.recurring?.interval;
+  if (interval === 'month') return 'monthly';
+  if (interval === 'year') return 'annual';
+  if (account.subscription_interval === 'monthly' || account.subscription_interval === 'annual') {
+    return account.subscription_interval;
+  }
+  logger.warn('Could not tell the plan of a stopped renewal; counted as monthly', { subscriptionId: sub.id });
+  return 'monthly';
+}
+
+function invoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
+  return idOf(invoice.parent?.subscription_details?.subscription);
+}
+
+// Steps 1 and 2: set the subscription to end at the period's end, marked as
+// ours, then record the check, email the customer and alert the owner.
+async function planRenewalEnding(
+  sub: Stripe.Subscription,
+  account: RenewalAccount,
+  refusal: RenewalRefusal,
+  kind: 'address_change' | 'renewal',
+  eventId: string,
+): Promise<Apply> {
+  if (isEnding(sub)) {
+    // Already ending: only our own earlier attempt at this same event goes on.
+    if (!isOurRetry(sub, eventId)) return noop;
+  } else {
+    await getStripe().subscriptions.update(sub.id, {
+      cancel_at_period_end: true,
+      metadata: { [US_ONLY_END]: 'true', [US_ONLY_EVENT]: eventId },
+    });
+  }
+
+  const plan = renewalPlanOf(sub, account);
+  const periodEnd = sub.items.data[0]?.current_period_end ?? sub.cancel_at;
+  if (!periodEnd) throw new Error(`Subscription ${sub.id} has no period end`);
+  let reason: 'address' | 'card' | 'card_unknown' = refusal.source;
+  if (refusal.source === 'card' && refusal.country === null) reason = 'card_unknown';
+  const email = buildRenewalEndingEmail(periodEnd, account.time_zone, reason);
+
+  return async (client, alerts, mails) => {
+    await recordCountryCheck({ country: refusal.country, plan, kind }, client);
+    mails.push({ to: account.email, kind: 'renewal_country_ending', ...email });
+    alerts.push({
+      kind: 'renewal_country_ending',
+      subject: 'Renewal stopped: outside the US',
+      lines: [sentence([PLAN_LABELS[plan], refusal.country ?? 'country unknown']), ENDING_LINE],
+      link: USERS_LINK,
+    });
+  };
+}
+
+// Step 1b: the address is back in the US. Renewal is turned back on only when
+// we turned it off (the mark) and the renewal card is known to be US too. A
+// subscription the customer chose to cancel has no mark and is left alone, and
+// so is one whose account is being deleted.
+async function clearRenewalEnding(
+  sub: Stripe.Subscription,
+  customer: Stripe.Customer,
+  account: RenewalAccount,
+): Promise<void> {
+  if (!isEnding(sub)) return clearStaleMark(sub);
+  if (!isOurEnding(sub)) return;
+  if (sub.metadata?.[PAUSE_MARKER] === '1' || account.deletion_scheduled_at !== null) return;
+  if (!checkoutAllowed(await renewalCardCountry(sub, customer))) return;
+  // An empty string unsets a Stripe metadata key.
+  await getStripe().subscriptions.update(sub.id, {
+    cancel_at_period_end: false,
+    metadata: { [US_ONLY_END]: '', [US_ONLY_EVENT]: '' },
+  });
+}
+
+// The undo shared by customer.updated and customer.subscription.updated: only
+// an allowed address gets it (a refused one is Step 1's to end, not to undo).
+async function undoEndingIfAddressAllowed(
+  sub: Stripe.Subscription,
+  customer: Stripe.Customer,
+  account: RenewalAccount,
+): Promise<boolean> {
+  if (!checkoutAllowed(customer.address?.country ?? null)) return false;
+  await clearRenewalEnding(sub, customer, account);
+  return true;
+}
+
+// Step 1. Only the account's stored subscription is checked.
+async function planAddressChange(customerId: string, eventId: string): Promise<Apply> {
+  const account = await renewalAccountOf(customerId);
+  if (!account?.stripe_subscription_id) return noop;
+  const customer = await liveCustomer(customerId);
+  if (!customer) return noop;
+  const sub = await retrieveSubscription(account.stripe_subscription_id);
+  if (!sub || !LIVE_STATUSES.has(sub.status)) return noop;
+
+  if (await undoEndingIfAddressAllowed(sub, customer, account)) return noop;
+  return planRenewalEnding(
+    sub,
+    account,
+    { country: customer.address?.country ?? null, source: 'address' },
+    'address_change',
+    eventId,
+  );
+}
+
+// A card-only ending (Step 2) can outlive the card swap that fixes it: the
+// customer's new default arrives as customer.updated, possibly before Stripe
+// drops the subscription's own old card. So a subscription update that still
+// carries our mark runs the undo too. Updates without our mark cost nothing.
+// No loop: Step 2 leaves a GB card ending (the undo checks the card), and the
+// undo leaves the mark cleared, so the follow-up update carries no mark.
+async function undoEndingOnSubscriptionUpdate(eventSub: Stripe.Subscription): Promise<void> {
+  if (!eventSub.metadata?.[US_ONLY_END] && !eventSub.metadata?.[US_ONLY_EVENT]) return;
+  const sub = await retrieveSubscription(eventSub.id);
+  if (!sub || !LIVE_STATUSES.has(sub.status)) return;
+  const customerId = idOf(sub.customer);
+  if (!customerId) return;
+  const account = await renewalAccountOf(customerId);
+  if (!account || account.stripe_subscription_id !== sub.id) return;
+  const customer = await liveCustomer(customerId);
+  if (!customer) return;
+  await undoEndingIfAddressAllowed(sub, customer, account);
+}
+
+// Step 2: a few days before the renewal is charged.
+async function planUpcomingRenewal(invoice: Stripe.Invoice, eventId: string): Promise<Apply> {
+  const subId = invoiceSubscriptionId(invoice);
+  if (!subId) return noop;
+  const sub = await retrieveSubscription(subId);
+  if (!sub || !LIVE_STATUSES.has(sub.status)) return noop;
+  // Already ending and not our own retry: nothing to check.
+  if (isEnding(sub) && !isOurRetry(sub, eventId)) return noop;
+  const customerId = idOf(sub.customer);
+  if (!customerId) return noop;
+  const account = await renewalAccountOf(customerId);
+  if (!account) return noop;
+  const customer = await liveCustomer(customerId);
+  if (!customer) return noop;
+
+  const refusal = await renewalRefusalOf(customer, sub, invoice.amount_due > 0);
+  if (!refusal) {
+    await clearStaleMark(sub);
+    return noop;
+  }
+  return planRenewalEnding(sub, account, refusal, 'renewal', eventId);
+}
+
+type RenewalInvoiceOutcome = 'deleted' | 'voided' | 'nothing_due' | 'paid' | 'uncollectible' | 'unknown';
+
+// Voids an open invoice. One that turns out to be void already (a concurrent
+// or earlier attempt) counts as done.
+async function voidRenewalInvoice(invoiceId: string): Promise<RenewalInvoiceOutcome> {
+  const stripe = getStripe();
+  try {
+    await stripe.invoices.voidInvoice(invoiceId);
+    return 'voided';
+  } catch (err) {
+    if (!(err instanceof Stripe.errors.StripeInvalidRequestError)) throw err;
+    const again = await stripe.invoices.retrieve(invoiceId);
+    if (again.status === 'void') return 'voided';
+    throw err;
+  }
+}
+
+// What an invoice that can no longer be voided ended up as.
+function settledOutcome(invoice: Stripe.Invoice): RenewalInvoiceOutcome {
+  if (invoice.status === 'void') return 'voided';
+  // Nothing due only when the invoice was for nothing; a total paid from the
+  // customer's credit balance was still paid for.
+  if (invoice.status === 'paid') return invoice.amount_paid > 0 || invoice.total > 0 ? 'paid' : 'nothing_due';
+  if (invoice.status === 'uncollectible') return 'uncollectible';
+  return 'unknown';
+}
+
+// The renewal invoice, once its subscription is cancelled, so nothing is
+// charged. A subscription's invoice can't be deleted, only voided, and only
+// once finalized: a draft is finalized (without auto-advance, so Stripe
+// doesn't try to collect it) and then voided. A zero invoice finalizes
+// straight to paid with nothing charged. An open one is voided. One Stripe no
+// longer has, or already void (an earlier attempt), counts as done. A paid one
+// is left for the owner to refund.
+async function removeRenewalInvoice(invoiceId: string): Promise<RenewalInvoiceOutcome> {
+  const stripe = getStripe();
+  try {
+    let invoice = await stripe.invoices.retrieve(invoiceId);
+    if (invoice.status === 'draft') {
+      invoice = await stripe.invoices.finalizeInvoice(invoiceId, { auto_advance: false });
+    }
+    if (invoice.status === 'open') return await voidRenewalInvoice(invoiceId);
+    return settledOutcome(invoice);
+  } catch (err) {
+    if (stripeErrorCode(err) === 'resource_missing') return 'deleted';
+    throw err;
+  }
+}
+
+const RENEWAL_CANCELLED = 'Cancelled at renewal: paid plans are US-only at launch.';
+
+function renewalOutcomeLine(outcome: RenewalInvoiceOutcome): string {
+  switch (outcome) {
+    case 'deleted':
+      return `${RENEWAL_CANCELLED} The renewal invoice was deleted before it was charged.`;
+    case 'voided':
+      return `${RENEWAL_CANCELLED} The renewal invoice was voided before it was charged.`;
+    case 'nothing_due':
+      return `${RENEWAL_CANCELLED} The renewal invoice was for nothing, so nothing was charged.`;
+    case 'paid':
+      return `${RENEWAL_CANCELLED} The renewal invoice was already paid, by card or account credit. Refund it, or credit it back, in the Stripe dashboard.`;
+    case 'uncollectible':
+      return `${RENEWAL_CANCELLED} The renewal invoice is uncollectible. Check it in the Stripe dashboard.`;
+    case 'unknown':
+      return `${RENEWAL_CANCELLED} The renewal invoice's status is unclear. Check it in the Stripe dashboard.`;
+  }
+}
+
+// Step 3, the backstop: a renewal invoice was just created for a subscription
+// that should not renew. The subscription is cancelled now, without
+// proration, and the invoice removed before Stripe charges it (about an hour
+// after creation). Then the account goes to free.
+async function planRenewalCancel(invoice: Stripe.Invoice, eventId: string): Promise<Apply> {
+  const subId = invoiceSubscriptionId(invoice);
+  const customerId = idOf(invoice.customer);
+  if (!subId || !customerId || !invoice.id) return noop;
+  const sub = await retrieveSubscription(subId);
+  if (!sub) return noop;
+  // A cancelled subscription goes on only when this event cancelled it (a
+  // retry after the transaction failed). The comment also carries the refused
+  // country, so the retry records the same row without checking again.
+  const prefix = `${US_ONLY_CANCEL_PREFIX}${eventId}:`;
+  const comment = sub.cancellation_details?.comment;
+  const ourRetry = sub.status === 'canceled' && typeof comment === 'string' && comment.startsWith(prefix);
+  if (!LIVE_STATUSES.has(sub.status) && !ourRetry) return noop;
+  const account = await renewalAccountOf(customerId);
+  if (!account) return noop;
+
+  let refusal: { country: string | null };
+  if (ourRetry) {
+    refusal = { country: comment.slice(prefix.length) || null };
+  } else {
+    const customer = await liveCustomer(customerId);
+    if (!customer) return noop;
+    const found = await renewalRefusalOf(customer, sub, invoice.amount_due > 0);
+    if (!found) return noop;
+    refusal = found;
+    try {
+      await getStripe().subscriptions.cancel(subId, {
+        prorate: false,
+        invoice_now: false,
+        cancellation_details: { comment: `${prefix}${found.country ?? ''}` },
+      });
+    } catch (err) {
+      // Already gone counts as done.
+      if (stripeErrorCode(err) !== 'resource_missing') throw err;
+    }
+  }
+  const outcome = await removeRenewalInvoice(invoice.id);
+  const plan = renewalPlanOf(sub, account);
+  // "Nothing was charged" is only true when the invoice was removed; otherwise
+  // the owner sorts it out and tells the customer.
+  const nothingCharged = outcome === 'deleted' || outcome === 'voided' || outcome === 'nothing_due';
+  const email = nothingCharged ? buildRenewalCancelledEmail() : null;
+  if (!email) logger.warn('Renewal invoice not removed after a US-only cancel', { eventId, outcome });
+
+  return async (client, alerts, mails) => {
+    await recordCountryCheck({ country: refusal.country, plan, kind: 'renewal' }, client);
+    // Returns the values from before the update, for counting.
+    const { rows: before } = await client.query<{
+      subscription_tier: string;
+      subscription_cancelled_at: Date | null;
+    }>(
+      `WITH prev AS (
+         SELECT id, subscription_tier, subscription_cancelled_at FROM accounts
+          WHERE stripe_subscription_id = $1 AND subscription_interval IS DISTINCT FROM 'lifetime'
+            FOR UPDATE
+       )
+       UPDATE accounts a
+          SET subscription_tier = 'free', stripe_subscription_id = NULL, subscription_period_end = NULL,
+              subscription_cancelled_at = NULL, updated_at = NOW()
+         FROM prev WHERE a.id = prev.id
+       RETURNING prev.subscription_tier, prev.subscription_cancelled_at`,
+      [subId],
+    );
+    // As in planSubscription: a cancel at period end was counted when it was
+    // set; this counts an immediate one.
+    if (before.some((r) => r.subscription_tier !== 'free' && r.subscription_cancelled_at === null)) {
+      await recordOwnerEvent('subscription_cancelled', client);
+    }
+    if (email) mails.push({ to: account.email, kind: 'renewal_country_cancelled', ...email });
+    alerts.push({
+      kind: 'renewal_country_cancelled',
+      subject: 'Renewal cancelled: outside the US',
+      lines: [sentence([PLAN_LABELS[plan], refusal.country ?? 'country unknown']), renewalOutcomeLine(outcome)],
+      link: USERS_LINK,
+    });
+  };
+}
+
 // Refunds and disputes only affect lifetime access; subscriptions follow
 // Stripe's own lifecycle. The payment intent is kept so a won dispute can
 // still find the account. Returns whether a lifetime account was revoked.
@@ -450,7 +882,9 @@ function restoreLifetime(paymentIntent: string | null): Apply {
 async function planEvent(event: Stripe.Event): Promise<Apply | null> {
   switch (event.type) {
     case 'customer.subscription.created':
+      return planSubscription(event.data.object.id, false);
     case 'customer.subscription.updated':
+      await undoEndingOnSubscriptionUpdate(event.data.object);
       return planSubscription(event.data.object.id, false);
     case 'customer.subscription.deleted':
       return planSubscription(event.data.object.id, true);
@@ -485,6 +919,15 @@ async function planEvent(event: Stripe.Event): Promise<Apply | null> {
       const charge = event.data.object;
       // `refunded` is true only once the full amount is refunded.
       return charge.refunded ? planRefund(charge) : noop;
+    }
+    case 'customer.updated':
+      return planAddressChange(event.data.object.id, event.id);
+    case 'invoice.upcoming':
+      return planUpcomingRenewal(event.data.object, event.id);
+    case 'invoice.created': {
+      const invoice = event.data.object;
+      // Only renewals are checked; other invoices aren't recorded.
+      return invoice.billing_reason === 'subscription_cycle' ? planRenewalCancel(invoice, event.id) : null;
     }
     case 'charge.dispute.created':
       return planDispute(event.data.object);
@@ -523,6 +966,7 @@ export async function handleStripeWebhook(req: Request, res: Response) {
     if (!apply) return res.json({ received: true });
 
     const alerts: OwnerAlert[] = [];
+    const mails: CustomerMail[] = [];
     const client = await db.connect();
     try {
       await client.query('BEGIN');
@@ -536,7 +980,7 @@ export async function handleStripeWebhook(req: Request, res: Response) {
         await client.query('ROLLBACK');
         return res.json({ received: true });
       }
-      await apply(client, alerts);
+      await apply(client, alerts, mails);
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
@@ -545,6 +989,7 @@ export async function handleStripeWebhook(req: Request, res: Response) {
       client.release();
     }
     for (const alert of alerts) void sendOwnerAlert(alert);
+    for (const mail of mails) void sendCustomerMail(mail);
     res.json({ received: true });
   } catch (err) {
     logger.error('POST /webhooks/stripe failed', err, { eventType: event.type });
