@@ -1041,12 +1041,12 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only checkout', () => {
     expect(await kinds()).toEqual(['subscription_started']);
   });
 
-  it('a paid subscription with no payment found is cancelled and the alert asks for a manual refund', async () => {
-    const { customer } = await createAccount();
+  it('a paid subscription with no payment found is cancelled, stamps nothing, and the alert asks for a manual refund', async () => {
+    const { id, customer } = await createAccount();
     listInvoicePayments.mockResolvedValue({ data: [] } as never);
     retrieveSub.mockResolvedValue(sub('sub_nopay', customer) as never);
     cancelSub.mockResolvedValue(sub('sub_nopay', customer, 'canceled') as never);
-    const session = subscriptionSession(customer, 'sub_nopay', 'US');
+    const session = subscriptionSession(customer, 'sub_nopay', 'US', { metadata: { accountId: String(id) } });
     expect((await sendEvent('checkout.session.completed', session)).status).toBe(200);
     expect(cancelSub).toHaveBeenCalledWith('sub_nopay');
     expect(createRefund).not.toHaveBeenCalled();
@@ -1054,9 +1054,10 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only checkout', () => {
     await vi.waitFor(() => expect(alerts()).toHaveLength(1));
     expect(lines(2)).toEqual([
       'Monthly, country unknown, $5.00.',
-      'Refund needed: no payment was found to refund automatically. Refund it in the Stripe dashboard.',
+      'Refund needed: no payment was found to refund automatically. Refund it in the Stripe dashboard, then let the grower know. The app has shown them nothing.',
     ]);
     expect(alerts()[0].text).not.toContain('Refunded:');
+    expect(await stampOf(id)).toEqual({ kind: null, recent: null });
   });
 
   it('a refused subscription whose created event landed first sets the account back to free', async () => {
@@ -1187,22 +1188,11 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only checkout', () => {
     expect(lines(2)).toEqual(['Lifetime, FR, $0.00.', CANCELLED]);
   });
 
-  it.each([
-    ['refunded', 'lifetime'],
-    ['no payment found', 'subscription'],
-  ])('refused paid checkout stamps the account refused_country (%s)', async (_label, kind) => {
+  it('refused paid checkout stamps the account refused_country (refunded)', async () => {
     const { id, customer } = await createAccount();
     retrievePi.mockResolvedValue(intent('GB') as never);
     createRefund.mockResolvedValue({ id: 're_stamp' } as never);
-    let session;
-    if (kind === 'lifetime') {
-      session = lifetimeSession(customer, 'US', { metadata: { accountId: String(id), plan: 'lifetime' } });
-    } else {
-      listInvoicePayments.mockResolvedValue({ data: [] } as never);
-      retrieveSub.mockResolvedValue(sub('sub_stamp_nopay', customer) as never);
-      cancelSub.mockResolvedValue(sub('sub_stamp_nopay', customer, 'canceled') as never);
-      session = subscriptionSession(customer, 'sub_stamp_nopay', 'US', { metadata: { accountId: String(id), plan: 'monthly' } });
-    }
+    const session = lifetimeSession(customer, 'US', { metadata: { accountId: String(id), plan: 'lifetime' } });
     expect((await sendEvent('checkout.session.completed', session)).status).toBe(200);
     expect(await stampOf(id)).toEqual({ kind: 'refused_country', recent: true });
   });
