@@ -314,14 +314,16 @@ async function refundInFull(sessionId: string, eventId: string, paymentIntent: s
 const REFUNDED_LINE = 'Refunded: paid plans are US-only at launch.';
 const CANCELLED_LINE = 'Cancelled: paid plans are US-only at launch.';
 const REFUND_NEEDED_LINE =
-  'Refund needed: no payment was found to refund automatically. Refund it in the Stripe dashboard.';
+  'Refund needed: no payment was found to refund automatically. Refund it in the Stripe dashboard, then let the grower know. The app has shown them nothing.';
 const DISPUTED_LINE = 'Refund blocked: the payment is disputed. Handle it in the Stripe Dashboard.';
 
 type RefusedKind = 'refused_country' | 'refused_country_unpaid';
 
 const REFUND_OUTCOMES: Record<RefundResult, { line: string; stamp: RefusedKind | null }> = {
   refunded: { line: REFUNDED_LINE, stamp: 'refused_country' },
-  no_payment: { line: REFUND_NEEDED_LINE, stamp: 'refused_country' },
+  // Nothing was refunded, so "Your payment was refunded" would be untrue. The
+  // grower sees no notice until Robert refunds by hand and tells them.
+  no_payment: { line: REFUND_NEEDED_LINE, stamp: null },
   // Neither notice would be true, and the grower has already charged back.
   disputed: { line: DISPUTED_LINE, stamp: null },
 };
