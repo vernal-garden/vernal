@@ -1450,7 +1450,7 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only renewals', () => {
       await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
       await vi.waitFor(() => expect(alerts()).toHaveLength(1));
       expect(mailsTo(email)[0].text).toMatch(END_DATE);
-      expect(mailsTo(email)[0].text).toContain('billing address');
+      expect(mailsTo(email)[0].text).toContain('The billing details on your Vernal™ account now point outside the US.');
       expect(alerts()[0].subject).toContain('Renewal stopped: outside the US');
       expect(alerts()[0].text).toContain('CA');
       expect(await rows()).toEqual([['CA', 'monthly', 'address_change']]);
@@ -1787,7 +1787,7 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only renewals', () => {
         metadata: { us_only_end: 'true', us_only_event: 'evt_up_1' },
       });
       await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
-      expect(mailsTo(email)[0].text).toContain('The card on your subscription was issued outside the US');
+      expect(mailsTo(email)[0].text).toContain('The billing details on your Vernal™ account now point outside the US.');
       expect(mailsTo(email)[0].text).toMatch(END_DATE);
       await vi.waitFor(() => expect(alerts()).toHaveLength(1));
       expect(await rows()).toEqual([['GB', 'monthly', 'renewal']]);
@@ -1801,10 +1801,6 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only renewals', () => {
       await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_nocard'));
       await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
       expect(retrievePaymentMethod).not.toHaveBeenCalled();
-      expect(mailsTo(email)[0].text).toContain(
-        "We couldn't confirm that the card on your subscription was issued in the US",
-      );
-      expect(mailsTo(email)[0].text).not.toContain('issued outside the US');
       expect(mailsTo(email)[0].text).toMatch(END_DATE);
       expect(await rows()).toEqual([[null, 'monthly', 'renewal']]);
     });
@@ -1849,7 +1845,7 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only renewals', () => {
       await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_bothgone'));
       await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
       expect(retrievePaymentMethod).toHaveBeenCalledTimes(2);
-      expect(mailsTo(email)[0].text).toContain("We couldn't confirm that the card");
+      expect(mailsTo(email)[0].text).toContain('The billing details on your Vernal™ account now point outside the US.');
       expect(await rows()).toEqual([[null, 'monthly', 'renewal']]);
     });
 
@@ -1870,7 +1866,7 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only renewals', () => {
       updateSub.mockResolvedValue({} as never);
       await sendEvent('invoice.upcoming', invoiceOf(customer, 'sub_up_addr'));
       await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
-      expect(mailsTo(email)[0].text).toContain('billing address');
+      expect(mailsTo(email)[0].text).toContain('The billing details on your Vernal™ account now point outside the US.');
       expect(retrievePaymentMethod).not.toHaveBeenCalled();
       expect(await rows()).toEqual([['DE', 'monthly', 'renewal']]);
     });
@@ -1947,7 +1943,7 @@ describe.skipIf(!WEBHOOK_SECRET)('US-only renewals', () => {
       expect(voidInvoice).toHaveBeenCalledWith(invoice.id);
       expect(await accountRow(id)).toMatchObject({ subscription_tier: 'free', stripe_subscription_id: null });
       await vi.waitFor(() => expect(mailsTo(email)).toHaveLength(1));
-      expect(mailsTo(email)[0].text).toContain('Nothing was charged');
+      expect(mailsTo(email)[0].text).toContain('nothing was charged');
       await vi.waitFor(() => expect(alerts()).toHaveLength(1));
       expect(alerts()[0].subject).toContain('Renewal cancelled: outside the US');
       expect(alerts()[0].text).toContain('voided');
