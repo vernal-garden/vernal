@@ -15,14 +15,14 @@ import { useConfig } from '../../context/ConfigContext';
 import { ALL_FEATURES_ON } from '../../lib/selfHostCopy';
 import { US_BILLING_COUNTRIES, OTHER_BILLING_COUNTRIES } from '../../lib/billingCountries';
 
-// Amendment 2 working text; Vernal MD gives final words.
+// Final wording (Vernal MD, cleared by General Counsel). Any change goes back to them.
 const COUNTRY_LABEL = 'Where is your billing address?';
-const COUNTRY_ERROR = 'Choose where your billing address is.';
-const COUNTRY_REFUSAL = 'Paid plans need a US billing address for now. Everything in Vernal Free stays open to you.';
+const COUNTRY_ERROR = 'Choose a country to continue.';
+const COUNTRY_REFUSAL = "Paid plans are US-only at launch. Your garden and the free plan aren't affected.";
 const CHECKOUT_NOTICES = {
   refused_country:
-    'Your payment was refunded. Paid plans need a US billing address and a card issued in the US for now. Your garden and everything in Vernal Free are unchanged.',
-  refused_country_unpaid: "Checkout didn't go through: paid plans are US-only at launch. Nothing was charged.",
+    'Your payment was refunded. Paid plans need a US billing address and a US-issued card at launch. Your garden and the free plan are unchanged.',
+  refused_country_unpaid: "Checkout didn't go through. Paid plans are US-only at launch. Nothing was charged.",
 } as const;
 
 const SUPPORTER_FEATURES = [
@@ -449,8 +449,7 @@ function SupporterView({ data }: { data: SubscriptionData }) {
             ? `Active until ${formatDate(data.periodEnd)}. Your subscription won't renew.`
             : data.hasCustomer
               ? `Next billing date: ${formatDate(data.periodEnd)}`
-              : // Working copy, pending Vernal MD confirmation.
-                'Supporter access, no billing.'}
+              : 'No billing on this account.'}
         </p>
       )}
 

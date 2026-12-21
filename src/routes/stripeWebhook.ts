@@ -426,6 +426,7 @@ type RenewalAccount = {
   id: number;
   email: string;
   time_zone: string;
+  display_name: string | null;
   subscription_interval: string | null;
   stripe_subscription_id: string | null;
   deletion_scheduled_at: Date | null;
@@ -434,7 +435,7 @@ type RenewalAccount = {
 // Null when the customer has no account here or the account is lifetime.
 async function renewalAccountOf(customerId: string): Promise<RenewalAccount | null> {
   const { rows } = await db.query<RenewalAccount>(
-    `SELECT id, email, time_zone, subscription_interval, stripe_subscription_id, deletion_scheduled_at
+    `SELECT id, email, time_zone, display_name, subscription_interval, stripe_subscription_id, deletion_scheduled_at
        FROM accounts WHERE stripe_customer_id = $1`,
     [customerId],
   );
@@ -560,9 +561,7 @@ async function planRenewalEnding(
   const plan = renewalPlanOf(sub, account);
   const periodEnd = sub.items.data[0]?.current_period_end ?? sub.cancel_at;
   if (!periodEnd) throw new Error(`Subscription ${sub.id} has no period end`);
-  let reason: 'address' | 'card' | 'card_unknown' = refusal.source;
-  if (refusal.source === 'card' && refusal.country === null) reason = 'card_unknown';
-  const email = buildRenewalEndingEmail(periodEnd, account.time_zone, reason);
+  const email = buildRenewalEndingEmail(periodEnd, account.time_zone, account.display_name);
 
   return async (client, alerts, mails) => {
     await recordCountryCheck({ country: refusal.country, plan, kind }, client);
@@ -782,7 +781,7 @@ async function planRenewalCancel(invoice: Stripe.Invoice, eventId: string): Prom
   // "Nothing was charged" is only true when the invoice was removed; otherwise
   // the owner sorts it out and tells the customer.
   const nothingCharged = outcome === 'deleted' || outcome === 'voided' || outcome === 'nothing_due';
-  const email = nothingCharged ? buildRenewalCancelledEmail() : null;
+  const email = nothingCharged ? buildRenewalCancelledEmail(account.display_name) : null;
   if (!email) logger.warn('Renewal invoice not removed after a US-only cancel', { eventId, outcome });
 
   return async (client, alerts, mails) => {
