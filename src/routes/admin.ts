@@ -9,6 +9,7 @@ import { listLifetimeRows } from '../lib/lifetime';
 import { getServerConfig } from '../lib/serverConfig';
 import { csvRow } from '../lib/csv';
 import { logger } from '../lib/logger';
+import { DEVICE_CLASSES } from './feedback';
 import { recordAdminAction } from '../lib/adminAudit';
 import { EVENT_KEYS, MICRO_FEEDBACK_TRIGGERS } from '../lib/eventKeys';
 import { getRequestMetrics } from '../lib/requestMetrics';
@@ -1034,6 +1035,14 @@ router.get('/feedback', async (req, res) => {
     res.status(400).json({ error: 'Invalid category' });
     return;
   }
+  const device = queryString(req.query.device);
+  if (
+    req.query.device !== undefined &&
+    (!device || (device !== 'unknown' && !(DEVICE_CLASSES as readonly string[]).includes(device)))
+  ) {
+    res.status(400).json({ error: 'Invalid device' });
+    return;
+  }
   const surface = queryString(req.query.surface);
   const page = parsePage(req.query.page);
 
@@ -1050,12 +1059,18 @@ router.get('/feedback', async (req, res) => {
       params.push(surface);
       where.push(`f.source_surface = $${params.length}`);
     }
+    if (device === 'unknown') {
+      where.push('f.device_class IS NULL');
+    } else if (device) {
+      params.push(device);
+      where.push(`f.device_class = $${params.length}`);
+    }
     const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
     const [dataResult, totalResult, countsResult, surfacesResult] = await Promise.all([
       db.query(
         `SELECT f.id, f.category, LEFT(f.message, 120) AS preview, f.source_surface,
-                f.app_version, f.status, f.created_at,
+                f.app_version, f.device_class, f.touch_input, f.status, f.created_at,
                 COALESCE(NULLIF(TRIM(a.display_name), ''), a.email) AS user_label
          FROM feedback_submissions f
          LEFT JOIN accounts a ON a.id = f.user_id
@@ -1086,6 +1101,8 @@ router.get('/feedback', async (req, res) => {
         preview: r.preview,
         sourceSurface: r.source_surface,
         appVersion: r.app_version,
+        deviceClass: r.device_class,
+        touchInput: r.touch_input,
         status: r.status,
         createdAt: r.created_at,
         userLabel: r.user_label,
@@ -1111,7 +1128,7 @@ router.get('/feedback/:id', async (req, res) => {
   try {
     const result = await db.query(
       `SELECT f.id, f.user_id, f.category, f.message, f.source_surface, f.app_version,
-              f.status, f.created_at, f.updated_at,
+              f.device_class, f.touch_input, f.status, f.created_at, f.updated_at,
               a.id AS a_id, a.display_name AS a_display_name, a.email AS a_email
        FROM feedback_submissions f
        LEFT JOIN accounts a ON a.id = f.user_id
@@ -1130,6 +1147,8 @@ router.get('/feedback/:id', async (req, res) => {
       message: r.message,
       sourceSurface: r.source_surface,
       appVersion: r.app_version,
+      deviceClass: r.device_class,
+      touchInput: r.touch_input,
       status: r.status,
       createdAt: r.created_at,
       updatedAt: r.updated_at,

@@ -32,7 +32,7 @@ async function createUser(email: string, password = 'Password123!'): Promise<num
 
 async function getRow(id: number) {
   const { rows } = await pool.query(
-    'SELECT user_id, category, message, source_surface, app_version, status FROM feedback_submissions WHERE id = $1',
+    'SELECT user_id, category, message, source_surface, app_version, status, device_class, touch_input FROM feedback_submissions WHERE id = $1',
     [id],
   );
   return rows[0];
@@ -172,6 +172,62 @@ describe('POST /api/feedback', () => {
     expect(mail.html).not.toContain(email);
     expect(mail.text).not.toContain('From:');
     expect(mail.html).not.toContain('From:');
+  });
+
+  it('stores device_class and touch_input when sent', async () => {
+    const res = await (await guestAgent())
+      .post('/api/feedback')
+      .send({ ...validBody, deviceClass: 'tablet', touchInput: true });
+    expect(res.status).toBe(201);
+    const row = await getRow(res.body.id);
+    expect(row.device_class).toBe('tablet');
+    expect(row.touch_input).toBe(true);
+  });
+
+  it('stores device_class and touch_input as null when omitted', async () => {
+    const res = await (await guestAgent()).post('/api/feedback').send(validBody);
+    expect(res.status).toBe(201);
+    const row = await getRow(res.body.id);
+    expect(row.device_class).toBeNull();
+    expect(row.touch_input).toBeNull();
+  });
+
+  it('stores null for an unknown deviceClass and a non-boolean touchInput, without a 400', async () => {
+    const res = await (await guestAgent())
+      .post('/api/feedback')
+      .send({ ...validBody, deviceClass: 'phone', touchInput: 'yes' });
+    expect(res.status).toBe(201);
+    const row = await getRow(res.body.id);
+    expect(row.device_class).toBeNull();
+    expect(row.touch_input).toBeNull();
+  });
+
+  it('puts the device line in the notification email', async () => {
+    process.env.FEEDBACK_NOTIFY_EMAIL = 'owner@example.test';
+
+    const withDevice = await (await guestAgent())
+      .post('/api/feedback')
+      .send({ ...validBody, deviceClass: 'mobile', touchInput: true });
+    expect(withDevice.status).toBe(201);
+    await vi.waitFor(() => expect(sendMailMock).toHaveBeenCalledTimes(1));
+    expect(sendMailMock.mock.calls[0][0].text).toContain('Device: mobile, touch');
+    expect(sendMailMock.mock.calls[0][0].html).toContain('Device: mobile, touch');
+
+    sendMailMock.mockClear();
+    const noTouch = await (await guestAgent())
+      .post('/api/feedback')
+      .send({ ...validBody, deviceClass: 'desktop', touchInput: false });
+    expect(noTouch.status).toBe(201);
+    await vi.waitFor(() => expect(sendMailMock).toHaveBeenCalledTimes(1));
+    expect(sendMailMock.mock.calls[0][0].text).toContain('Device: desktop, no touch');
+    expect(sendMailMock.mock.calls[0][0].html).toContain('Device: desktop, no touch');
+
+    sendMailMock.mockClear();
+    const without = await (await guestAgent()).post('/api/feedback').send(validBody);
+    expect(without.status).toBe(201);
+    await vi.waitFor(() => expect(sendMailMock).toHaveBeenCalledTimes(1));
+    expect(sendMailMock.mock.calls[0][0].text).toMatch(/^Device: unknown$/m);
+    expect(sendMailMock.mock.calls[0][0].html).toContain('Device: unknown<br>');
   });
 
   it('still returns 201 and saves the row when sendMail rejects', async () => {

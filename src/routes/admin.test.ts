@@ -949,6 +949,44 @@ describe('Phase 37 admin API', () => {
       expect(res.status).toBe(400);
     });
 
+    it('returns device fields on list and detail', async () => {
+      await pool.query(`UPDATE feedback_submissions SET device_class = 'mobile', touch_input = true WHERE id = $1`, [newId]);
+      await pool.query(`UPDATE feedback_submissions SET device_class = 'desktop', touch_input = false WHERE id = $1`, [reviewedId]);
+
+      const list = await adminAgent.get('/api/admin/feedback?status=everything');
+      const byId = (id: number) => list.body.data.find((f: { id: number }) => f.id === id);
+      expect(byId(newId)).toEqual(expect.objectContaining({ deviceClass: 'mobile', touchInput: true }));
+      expect(byId(reviewedId)).toEqual(expect.objectContaining({ deviceClass: 'desktop', touchInput: false }));
+      expect(byId(closedId)).toEqual(expect.objectContaining({ deviceClass: null, touchInput: null }));
+
+      const detail = await adminAgent.get(`/api/admin/feedback/${newId}`);
+      expect(detail.body).toEqual(expect.objectContaining({ deviceClass: 'mobile', touchInput: true }));
+    });
+
+    it('filters by ?device=', async () => {
+      await pool.query(`UPDATE feedback_submissions SET device_class = 'mobile', touch_input = true WHERE id = $1`, [newId]);
+      await pool.query(`UPDATE feedback_submissions SET device_class = 'desktop', touch_input = false WHERE id = $1`, [reviewedId]);
+      await pool.query(`UPDATE feedback_submissions SET device_class = NULL, touch_input = NULL WHERE id = $1`, [closedId]);
+      const mobile = await adminAgent.get('/api/admin/feedback?status=everything&device=mobile');
+      expect(mobile.status).toBe(200);
+      expect(mobile.body.data.map((f: { id: number }) => f.id)).toEqual([newId]);
+      expect(mobile.body.total).toBe(1);
+
+      const unknown = await adminAgent.get('/api/admin/feedback?status=everything&device=unknown');
+      expect(unknown.status).toBe(200);
+      const unknownIds = unknown.body.data.map((f: { id: number }) => f.id);
+      expect(unknownIds).toContain(closedId);
+      expect(unknownIds).not.toContain(newId);
+      expect(unknownIds).not.toContain(reviewedId);
+      expect(unknown.body.data.every((f: { deviceClass: string | null }) => f.deviceClass === null)).toBe(true);
+    });
+
+    it('returns 400 for device=phone', async () => {
+      const res = await adminAgent.get('/api/admin/feedback?device=phone');
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Invalid device');
+    });
+
     it('returns 400 for an inherited-key status value', async () => {
       const res = await adminAgent.get('/api/admin/feedback?status=toString');
       expect(res.status).toBe(400);

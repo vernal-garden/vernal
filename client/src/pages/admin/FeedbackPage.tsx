@@ -5,6 +5,7 @@ import {
   adminApi,
   apiErrorMessage,
   type FeedbackCategory,
+  type FeedbackDeviceFilter,
   type FeedbackDetail,
   type FeedbackList,
   type FeedbackStatus,
@@ -33,6 +34,13 @@ const CATEGORIES: Array<{ value: FeedbackCategory; label: string }> = [
   { value: 'feature_request', label: 'Idea' },
   { value: 'general', label: 'Other' },
   { value: 'data_quality', label: 'Data' },
+];
+
+const DEVICE_FILTERS: Array<{ value: FeedbackDeviceFilter; label: string }> = [
+  { value: 'mobile', label: 'Mobile' },
+  { value: 'tablet', label: 'Tablet' },
+  { value: 'desktop', label: 'Desktop' },
+  { value: 'unknown', label: 'Unknown' },
 ];
 
 const CATEGORY_LABEL: Record<FeedbackCategory, string> = {
@@ -64,6 +72,7 @@ interface Filters {
   status: FeedbackStatusFilter;
   category: FeedbackCategory | null;
   surface: string | null;
+  device: FeedbackDeviceFilter | null;
   page: number;
 }
 
@@ -73,6 +82,16 @@ function parseStatus(value: string | null): FeedbackStatusFilter {
 
 function parseCategory(value: string | null): FeedbackCategory | null {
   return CATEGORIES.some((c) => c.value === value) ? (value as FeedbackCategory) : null;
+}
+
+function parseDevice(value: string | null): FeedbackDeviceFilter | null {
+  return DEVICE_FILTERS.some((d) => d.value === value) ? (value as FeedbackDeviceFilter) : null;
+}
+
+function deviceLabel(deviceClass: FeedbackDeviceFilter | null, touchInput: boolean | null): string {
+  if (deviceClass === null || deviceClass === 'unknown') return EMPTY;
+  const name = deviceClass === 'mobile' ? 'Mobile' : deviceClass === 'tablet' ? 'Tablet' : 'Desktop';
+  return touchInput === true ? `${name} · touch` : name;
 }
 
 function parseId(value: string | null): number | null {
@@ -127,6 +146,7 @@ export default function FeedbackPage() {
   const status = parseStatus(searchParams.get('status'));
   const category = parseCategory(searchParams.get('category'));
   const surface = searchParams.get('surface') || null;
+  const device = parseDevice(searchParams.get('device'));
   const itemId = parseId(searchParams.get('item'));
   const page = parsePage(searchParams.get('page'));
 
@@ -146,8 +166,8 @@ export default function FeedbackPage() {
   const listReq = useRef(0);
   const detailReq = useRef(0);
   // Latest filters / selected item, read by async handlers after an await.
-  const filtersRef = useRef<Filters>({ status, category, surface, page });
-  filtersRef.current = { status, category, surface, page };
+  const filtersRef = useRef<Filters>({ status, category, surface, device, page });
+  filtersRef.current = { status, category, surface, device, page };
   const itemIdRef = useRef<number | null>(itemId);
   itemIdRef.current = itemId;
 
@@ -156,6 +176,7 @@ export default function FeedbackPage() {
       status?: FeedbackStatusFilter;
       category?: FeedbackCategory | null;
       surface?: string | null;
+      device?: FeedbackDeviceFilter | null;
       item?: number | null;
       page?: number;
     }) => {
@@ -169,6 +190,7 @@ export default function FeedbackPage() {
           if (changes.status !== undefined) put('status', changes.status, 'active');
           if (changes.category !== undefined) put('category', changes.category);
           if (changes.surface !== undefined) put('surface', changes.surface);
+          if (changes.device !== undefined) put('device', changes.device);
           if (changes.item !== undefined) put('item', changes.item === null ? null : String(changes.item));
           if (changes.page !== undefined) put('page', String(changes.page), '1');
           return next;
@@ -189,6 +211,7 @@ export default function FeedbackPage() {
         status: f.status,
         category: f.category ?? undefined,
         surface: f.surface ?? undefined,
+        device: f.device ?? undefined,
         page: f.page,
       });
       if (id !== listReq.current) return null;
@@ -224,8 +247,8 @@ export default function FeedbackPage() {
   useEffect(() => {
     setChecked(new Set());
     setBulkError(null);
-    void loadList({ status, category, surface, page });
-  }, [status, category, surface, page, loadList]);
+    void loadList({ status, category, surface, device, page });
+  }, [status, category, surface, device, page, loadList]);
 
   useEffect(() => {
     setActionError(null);
@@ -258,7 +281,7 @@ export default function FeedbackPage() {
     if (scroller) scroller.scrollTop = 0;
   }, [page]);
 
-  function changeFilter(changes: { status?: FeedbackStatusFilter; category?: FeedbackCategory | null; surface?: string | null }) {
+  function changeFilter(changes: { status?: FeedbackStatusFilter; category?: FeedbackCategory | null; surface?: string | null; device?: FeedbackDeviceFilter | null }) {
     setUrl({ ...changes, page: 1 });
   }
 
@@ -332,7 +355,7 @@ export default function FeedbackPage() {
   // ── List panel ──────────────────────────────────────────────────────────────
 
   const rows = list?.data ?? [];
-  const isDefaultView = status === 'active' && category === null && surface === null;
+  const isDefaultView = status === 'active' && category === null && surface === null && device === null;
   const surfaces = list?.surfaces ?? [];
   const surfaceOptions = surface && !surfaces.includes(surface) ? [surface, ...surfaces] : surfaces;
 
@@ -416,6 +439,21 @@ export default function FeedbackPage() {
             {surfaceOptions.map((s) => (
               <option key={s} value={s}>
                 {s}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label style={labelStyle}>
+          Device
+          <select
+            value={device ?? ''}
+            onChange={(e) => changeFilter({ device: (e.target.value || null) as FeedbackDeviceFilter | null })}
+            style={controlStyle}
+          >
+            <option value="">All</option>
+            {DEVICE_FILTERS.map((d) => (
+              <option key={d.value} value={d.value}>
+                {d.label}
               </option>
             ))}
           </select>
@@ -528,6 +566,7 @@ export default function FeedbackPage() {
                   </span>
                   <span style={{ display: 'flex', flexWrap: 'wrap', gap: '0 var(--sp-2)', fontSize: 12, color: 'var(--c-text-3)' }}>
                     <span>{row.sourceSurface || EMPTY}</span>
+                    <span>{deviceLabel(row.deviceClass, row.touchInput)}</span>
                     <span>{formatRelative(row.createdAt)}</span>
                     <span>{row.userLabel || 'Guest'}</span>
                   </span>
@@ -610,6 +649,7 @@ function FeedbackItem({ detail, busy, actionError, onMarkRead, onArchive, onRest
   const meta: Array<[string, ReactNode]> = [
     ['From', who],
     ['Surface', detail.sourceSurface || EMPTY],
+    ['Device', deviceLabel(detail.deviceClass, detail.touchInput)],
     ['Sent', formatDateTime(detail.createdAt)],
     ['App version', detail.appVersion || EMPTY],
   ];

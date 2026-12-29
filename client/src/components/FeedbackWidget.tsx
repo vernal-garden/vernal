@@ -4,6 +4,7 @@ import { ApiError } from '../lib/api';
 import { useCanvasMounted } from '../context/CanvasPresenceContext';
 import router from '../routes';
 import { getFeedbackOpener, onOpenFeedbackPanel } from '../lib/feedbackPanel';
+import { MOBILE_QUERY } from '../hooks/useIsMobile';
 
 // Persistent feedback widget — surface 3.1 of the Feedback Pipeline spec.
 
@@ -189,12 +190,21 @@ export default function FeedbackWidget({ bottomOffset = 0 }: Props) {
     if (!canSend || category === null) return;
     setStatus('sending');
     setError('');
+    // Read at send time, not mount: the window may have been resized or rotated since.
+    const deviceClass = window.matchMedia(MOBILE_QUERY).matches
+      ? 'mobile'
+      : window.matchMedia(TABLET_QUERY).matches
+        ? 'tablet'
+        : 'desktop';
+    const touchInput = window.matchMedia('(pointer: coarse)').matches;
     try {
       await api.post('/api/feedback', {
         category,
         message: message.trim(),
         sourceSurface: sourceSurfaceFor(pathname),
         appVersion: __APP_VERSION__,
+        deviceClass,
+        touchInput,
       });
       setSentCategories((prev) => new Set(prev).add(category));
       setStatus('success');
