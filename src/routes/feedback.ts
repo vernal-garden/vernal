@@ -17,6 +17,9 @@ const CATEGORY_LABELS: Record<Category, string> = {
   general: 'Other',
 };
 
+export const DEVICE_CLASSES = ['mobile', 'tablet', 'desktop'] as const;
+type DeviceClass = (typeof DEVICE_CLASSES)[number];
+
 const MESSAGE_MIN = 10;
 const MESSAGE_MAX = 5000;
 const META_MAX = 64;
@@ -47,6 +50,14 @@ function optionalMeta(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function optionalDeviceClass(value: unknown): DeviceClass | null {
+  return DEVICE_CLASSES.find((d) => d === value) ?? null;
+}
+
+function optionalBoolean(value: unknown): boolean | null {
+  return typeof value === 'boolean' ? value : null;
+}
+
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -64,6 +75,8 @@ interface NotifyParams {
   accountId: number | null;
   sourceSurface: string | null;
   appVersion: string | null;
+  deviceClass: DeviceClass | null;
+  touchInput: boolean | null;
 }
 
 // The email carries the account number and never the sender's email address (privacy policy v2.2).
@@ -71,6 +84,8 @@ function notify(p: NotifyParams): void {
   const account = p.accountId === null ? 'guest' : String(p.accountId);
   const surface = p.sourceSurface ?? 'unknown';
   const version = p.appVersion ?? 'unknown';
+  const touch = p.touchInput === null ? '' : p.touchInput ? ', touch' : ', no touch';
+  const device = `${p.deviceClass ?? 'unknown'}${touch}`;
   const subject = `Vernal feedback: ${CATEGORY_LABELS[p.category]} — ${surface}`;
 
   const text = [
@@ -79,6 +94,7 @@ function notify(p: NotifyParams): void {
     `Account: ${account}`,
     `Source surface: ${surface}`,
     `App version: ${version}`,
+    `Device: ${device}`,
     `Submission id: ${p.id}`,
   ].join('\n');
 
@@ -89,6 +105,7 @@ function notify(p: NotifyParams): void {
       Account: ${account}<br>
       Source surface: ${escapeHtml(surface)}<br>
       App version: ${escapeHtml(version)}<br>
+      Device: ${escapeHtml(device)}<br>
       Submission id: ${p.id}
     </p>
   `;
@@ -125,13 +142,15 @@ feedbackRouter.post(
 
     const sourceSurface = optionalMeta(req.body.sourceSurface);
     const appVersion = optionalMeta(req.body.appVersion);
+    const deviceClass = optionalDeviceClass(req.body.deviceClass);
+    const touchInput = optionalBoolean(req.body.touchInput);
     const account = req.session?.account ?? null;
 
     const { rows } = await db.query<{ id: number }>(
-      `INSERT INTO feedback_submissions (user_id, category, message, source_surface, app_version)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO feedback_submissions (user_id, category, message, source_surface, app_version, device_class, touch_input)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING id`,
-      [account?.id ?? null, category, trimmed, sourceSurface, appVersion],
+      [account?.id ?? null, category, trimmed, sourceSurface, appVersion, deviceClass, touchInput],
     );
     const id = rows[0].id;
 
@@ -151,6 +170,8 @@ feedbackRouter.post(
         accountId: account?.id ?? null,
         sourceSurface,
         appVersion,
+        deviceClass,
+        touchInput,
       });
     }
   },

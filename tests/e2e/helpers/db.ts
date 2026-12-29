@@ -479,3 +479,16 @@ export async function getAccountIdByEmail(email: string): Promise<string | null>
   const result = await getPool().query<{ id: string }>('SELECT id::text FROM accounts WHERE email = $1', [email]);
   return result.rows[0]?.id ?? null;
 }
+
+// The device columns of the newest feedback submission with this exact message
+// (unique per test, like getFeedbackByMessage).
+export async function getFeedbackDeviceByMessage(message: string): Promise<{
+  device_class: string | null; touch_input: boolean | null;
+} | null> {
+  const result = await getPool().query<{ device_class: string | null; touch_input: boolean | null }>(
+    `SELECT device_class, touch_input FROM feedback_submissions
+     WHERE message = $1 ORDER BY id DESC LIMIT 1`,
+    [message],
+  );
+  return result.rows[0] ?? null;
+}

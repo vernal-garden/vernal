@@ -223,6 +223,8 @@ export interface FeaturesReport {
 export type FeedbackStatus = 'new' | 'reviewed' | 'closed';
 export type FeedbackStatusFilter = 'active' | 'new' | 'reviewed' | 'closed' | 'everything';
 export type FeedbackCategory = 'bug' | 'feature_request' | 'general' | 'data_quality';
+export type FeedbackDeviceClass = 'mobile' | 'tablet' | 'desktop';
+export type FeedbackDeviceFilter = FeedbackDeviceClass | 'unknown';
 
 export interface FeedbackRow {
   id: number;
@@ -230,6 +232,8 @@ export interface FeedbackRow {
   /** First 120 characters of the message. */
   preview: string;
   sourceSurface: string | null;
+  deviceClass: 'mobile' | 'tablet' | 'desktop' | null;
+  touchInput: boolean | null;
   appVersion: string | null;
   status: FeedbackStatus;
   createdAt: string;
@@ -252,6 +256,8 @@ export interface FeedbackDetail {
   category: FeedbackCategory;
   message: string;
   sourceSurface: string | null;
+  deviceClass: 'mobile' | 'tablet' | 'desktop' | null;
+  touchInput: boolean | null;
   appVersion: string | null;
   status: FeedbackStatus;
   createdAt: string;
@@ -445,6 +451,7 @@ export const adminApi = {
     status?: FeedbackStatusFilter;
     category?: FeedbackCategory;
     surface?: string;
+    device?: 'mobile' | 'tablet' | 'desktop' | 'unknown';
     page?: number;
   }) => aget<FeedbackList>(`/feedback${qs(params)}`),
   feedbackItem: (id: number) => aget<FeedbackDetail>(`/feedback/${id}`),
