@@ -35,6 +35,8 @@ describe('loadServerConfig', () => {
       operatorName: null,
       operatorTermsUrl: null,
       operatorPrivacyUrl: null,
+      checkout: 'open',
+      promoCodes: false,
       sowingReminders: false,
       betaApplicationsCloseAt: new Date('2027-01-01T08:00:00Z'),
       betaEndsAt: new Date('2027-01-30T08:00:00Z'),
@@ -472,6 +474,37 @@ describe('LIFETIME_GRANT_APPLIED_AT', () => {
   });
 });
 
+describe('CHECKOUT', () => {
+  it('is closed when unset and official, open when unset and independent', () => {
+    expect(loadServerConfig({ ...base, OPERATOR: 'official' }).checkout).toBe('closed');
+    expect(loadServerConfig({ ...base, OPERATOR: 'independent' }).checkout).toBe('open');
+  });
+
+  it.each(['official', 'independent'])('open and closed override the default for %s', (operator) => {
+    const env = { ...base, OPERATOR: operator };
+    expect(loadServerConfig({ ...env, CHECKOUT: 'open' }).checkout).toBe('open');
+    expect(loadServerConfig({ ...env, CHECKOUT: 'closed' }).checkout).toBe('closed');
+  });
+
+  it('throws on a bad value and names the variable', () => {
+    expect(() => loadServerConfig({ ...base, CHECKOUT: 'yes' })).toThrow('CHECKOUT must be one of: open, closed');
+  });
+});
+
+describe('CHECKOUT_PROMO_CODES', () => {
+  it('is off when unset and on when set to on', () => {
+    expect(loadServerConfig(base).promoCodes).toBe(false);
+    expect(loadServerConfig({ ...base, CHECKOUT_PROMO_CODES: 'on' }).promoCodes).toBe(true);
+    expect(loadServerConfig({ ...base, CHECKOUT_PROMO_CODES: 'off' }).promoCodes).toBe(false);
+  });
+
+  it('throws on a bad value and names the variable', () => {
+    expect(() => loadServerConfig({ ...base, CHECKOUT_PROMO_CODES: 'true' })).toThrow(
+      'CHECKOUT_PROMO_CODES must be one of: on, off',
+    );
+  });
+});
+
 describe('setServerConfigForTests', () => {
   it('replaces the loaded config', () => {
     const custom: ServerConfig = {
@@ -484,6 +517,8 @@ describe('setServerConfigForTests', () => {
       operatorName: null,
       operatorTermsUrl: null,
       operatorPrivacyUrl: null,
+      checkout: 'closed',
+      promoCodes: true,
       sowingReminders: true,
       betaApplicationsCloseAt: new Date(0),
       betaEndsAt: new Date(0),

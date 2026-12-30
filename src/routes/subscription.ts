@@ -42,6 +42,15 @@ function requireBilling(_req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+// New purchases only; existing plans and the portal work either way. Runs before the
+// rate limiter so a refused request doesn't count toward it.
+function requireCheckoutOpen(_req: Request, res: Response, next: NextFunction) {
+  if (getServerConfig().checkout === 'closed') {
+    return res.status(403).json({ error: "Supporter plans aren't on sale yet.", code: 'checkout_closed' });
+  }
+  next();
+}
+
 interface SubscriptionRow {
   subscription_tier: 'free' | 'supporter';
   beta_participant_at: Date | null;
@@ -85,8 +94,11 @@ router.get('/', async (req, res) => {
     const row = rows[0];
     const tier = effectiveTier(row.subscription_tier);
     const beta = await getBetaSettings();
+    const config = getServerConfig();
     res.json({
-      billing: getServerConfig().billing === 'stripe',
+      billing: config.billing === 'stripe',
+      // Whether new purchases are on sale.
+      checkoutOpen: config.billing === 'stripe' && config.checkout === 'open',
       tier,
       isSupporter: tier === 'supporter',
       // Supporter access granted by beta participation, not by payment.
@@ -107,7 +119,7 @@ router.get('/', async (req, res) => {
 });
 
 // POST /api/subscription/checkout
-router.post('/checkout', requireBilling, checkoutLimiter, async (req, res) => {
+router.post('/checkout', requireBilling, requireCheckoutOpen, checkoutLimiter, async (req, res) => {
   const { interval, billingCountry } = req.body as { interval?: unknown; billingCountry?: unknown };
   if (interval !== 'monthly' && interval !== 'annual' && interval !== 'lifetime') {
     return res.status(400).json({ error: 'interval must be monthly, annual, or lifetime' });
@@ -210,7 +222,7 @@ router.post('/checkout', requireBilling, checkoutLimiter, async (req, res) => {
       mode,
       customer: customerId,
       line_items: [{ price: PRICE_IDS[interval], quantity: 1 }],
-      allow_promotion_codes: true,
+      allow_promotion_codes: getServerConfig().promoCodes,
       automatic_tax: { enabled: true },
       billing_address_collection: 'required',
       customer_update: { address: 'auto', name: 'auto' },

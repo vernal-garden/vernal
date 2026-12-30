@@ -81,3 +81,44 @@ test('an unverified account cannot start Supporter checkout', async ({ page }) =
   await expect(page.getByText('Verify your email address to buy Supporter.')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Send verification link' })).toBeVisible();
 });
+
+test('closed checkout shows the on-sale line instead of the buy button, even for an unverified account', async ({ page }) => {
+  const user = await createTestUser({ email: 'closed-unverified@example.com', password: 'Closed123!' });
+  await markUnverified(user.id);
+  await signIn(page, user.email, user.password);
+
+  await page.route('**/api/subscription', async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const response = await route.fetch();
+    const body = await response.json();
+    await route.fulfill({ response, json: { ...body, checkoutOpen: false } });
+  });
+
+  await page.goto('/account?section=subscription');
+  await expect(page.getByTestId('checkout-closed')).toContainText("Supporter plans aren't on sale yet.");
+  await expect(page.getByRole('button', { name: 'Become a Supporter' })).toHaveCount(0);
+  await expect(page.getByText('Verify your email address to buy Supporter.')).toHaveCount(0);
+});
+
+test('a checkout_closed refusal swaps the buy button for the on-sale line and focuses it', async ({ page }) => {
+  const user = await createTestUser({ email: 'closed-refusal@example.com', password: 'Refusal123!' });
+  await signIn(page, user.email, user.password);
+
+  await page.route('**/api/subscription/checkout', (route) =>
+    route.fulfill({
+      status: 403,
+      json: { error: "Supporter plans aren't on sale yet.", code: 'checkout_closed' },
+    }));
+
+  await page.goto('/account?section=subscription');
+  const buy = page.getByRole('button', { name: 'Become a Supporter' });
+  // The first click reveals the plan and country pickers; the second submits.
+  await buy.click();
+  await page.getByLabel('Where is your billing address?').selectOption('US');
+  await buy.click();
+
+  const closedLine = page.getByTestId('checkout-closed');
+  await expect(closedLine).toBeVisible();
+  await expect(buy).toHaveCount(0);
+  await expect(closedLine).toBeFocused();
+});

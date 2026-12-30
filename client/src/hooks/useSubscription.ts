@@ -13,6 +13,8 @@ export interface SubscriptionData {
   hasCustomer: boolean;
   /** Checkout is refused until the account's email address is verified. */
   emailVerified: boolean;
+  /** New purchases are on sale. False when the operator has closed checkout or billing is off. */
+  checkoutOpen: boolean;
   /**
    * Set once, right after the webhook refused a checkout for country; the server clears it on
    * that read. The tab reloads more than once, so the consumer must latch it.

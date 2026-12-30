@@ -29,6 +29,8 @@ async function loadMailer(mail: 'smtp' | 'off' = 'smtp') {
     operatorName: null,
     operatorTermsUrl: null,
     operatorPrivacyUrl: null,
+    checkout: 'open',
+    promoCodes: false,
     sowingReminders: false,
     betaApplicationsCloseAt: new Date('2027-01-01T08:00:00Z'),
     betaEndsAt: new Date('2027-01-30T08:00:00Z'),

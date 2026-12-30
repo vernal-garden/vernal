@@ -26,6 +26,10 @@ process.env.VISUAL_CROSSING_API_KEY ||= 'test-key';
 // Assigned, not ||=, so a developer's .env can't change it.
 process.env.OPERATOR = 'official';
 
+// The suites run as the official operator, whose default is closed. Assigned, not ||=, like OPERATOR.
+process.env.CHECKOUT = 'open';
+process.env.CHECKOUT_PROMO_CODES = 'off';
+
 // Suites that never import index.ts (unit tests of libs) still need a config.
 loadServerConfig();
 

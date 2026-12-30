@@ -92,6 +92,7 @@ The first migration turns on PostgreSQL's `pgcrypto` extension, which the databa
     - Point a webhook endpoint at `/api/webhooks/stripe` and send it these events: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `customer.updated`, `invoice.upcoming`, `invoice.created`, `charge.refunded`, `charge.dispute.created` and `charge.dispute.closed`.
     - Turn on upcoming renewal events in the billing settings. Without them, a renewal isn't checked until it is already being billed.
     - Allow only cards, in the payment method settings and in the customer portal. Paid plans are US-only, and the renewal check reads the issuing country of the card it will charge. A payment method without a card country, such as a bank debit, counts as outside the US and ends the renewal.
+  - `CHECKOUT=closed` stops new purchases without touching existing plans or billing management. `CHECKOUT_PROMO_CODES=on` lets customers enter Stripe promo codes at checkout; they are off by default.
 - **Email:**
   - `MAIL_MODE=off` runs without a mail server. Password resets and email changes aren't available then. Use `npm run account` instead (below).
   - To send email, leave it as `smtp` and set the `SMTP_*` settings.

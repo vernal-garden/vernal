@@ -70,6 +70,9 @@ export default defineConfig({
         MEDIA_DIR: path.join(os.tmpdir(), 'vernal-e2e-media'),
         // e2e covers vernal.garden's behavior.
         OPERATOR: 'official',
+        // The official operator's default is closed; e2e covers buying.
+        CHECKOUT: 'open',
+        CHECKOUT_PROMO_CODES: 'off',
         // Empty so .env can't fill them in: e2e runs must never mail the owner.
         ALERT_EMAIL_TO: '',
         FEEDBACK_NOTIFY_EMAIL: '',
