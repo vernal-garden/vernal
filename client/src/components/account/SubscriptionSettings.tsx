@@ -19,6 +19,8 @@ import { US_BILLING_COUNTRIES, OTHER_BILLING_COUNTRIES } from '../../lib/billing
 const COUNTRY_LABEL = 'Where is your billing address?';
 const COUNTRY_ERROR = 'Choose a country to continue.';
 const COUNTRY_REFUSAL = "Paid plans are US-only at launch. Your garden and the free plan aren't affected.";
+const CHECKOUT_CLOSED =
+  "Supporter plans aren't on sale yet. Everything on the free plan works in the meantime, and the buy button will be here when they open.";
 const CHECKOUT_NOTICES = {
   refused_country:
     'Your payment was refunded. Paid plans need a US billing address and a US-issued card at launch. Your garden and the free plan are unchanged.',
@@ -29,7 +31,6 @@ const SUPPORTER_FEATURES = [
   'Soil readings — track pH and nutrients per bed over time',
   'Amendment log — record fertilizer and amendment applications per bed',
   'Weather — local conditions plus your personal weather station',
-  'Priority support and early access to new features',
 ];
 
 const cardSt: React.CSSProperties = {
@@ -178,10 +179,12 @@ function IntervalSelector({
 // ── Free tier ─────────────────────────────────────────────────────────────────
 
 function FreeView({
+  checkoutOpen,
   emailVerified,
   onAlreadySupporter,
   onVerified,
 }: {
+  checkoutOpen: boolean;
   emailVerified: boolean;
   onAlreadySupporter: (message: string) => void;
   onVerified: () => void;
@@ -200,6 +203,14 @@ function FreeView({
   const [countryError, setCountryError] = useState(false);
   const [refusedCountry, setRefusedCountry] = useState(false);
   const countrySelectRef = useRef<HTMLSelectElement>(null);
+  // Set when checkout comes back checkout_closed although the loaded data said open.
+  const [refusedClosed, setRefusedClosed] = useState(false);
+  const closed = !checkoutOpen || refusedClosed;
+  const closedRef = useRef<HTMLParagraphElement>(null);
+  // Only a refusal removes the button under the user, so only then does focus move.
+  useEffect(() => {
+    if (refusedClosed) closedRef.current?.focus();
+  }, [refusedClosed]);
 
   function handleCountryChange(code: string) {
     setCountry(code);
@@ -229,6 +240,11 @@ function FreeView({
       const body = e instanceof ApiError ? (e.body as { error?: string; code?: string } | null) : null;
       if (body?.code === 'already_supporter') {
         onAlreadySupporter(body.error ?? "You're already a supporter.");
+        return;
+      }
+      if (body?.code === 'checkout_closed') {
+        setRefusedClosed(true);
+        setCheckoutLoading(false);
         return;
       }
       if (body?.code === 'email_unverified') {
@@ -271,9 +287,9 @@ function FreeView({
           ))}
         </ul>
 
-        {revealed && <IntervalSelector selected={interval} onSelect={setInterval_} disabled={unverified} />}
+        {!closed && revealed && <IntervalSelector selected={interval} onSelect={setInterval_} disabled={unverified} />}
 
-        {revealed && (
+        {!closed && revealed && (
           <div style={{ margin: 'var(--sp-3) 0 0' }}>
             <label
               htmlFor="billing-country"
@@ -336,22 +352,30 @@ function FreeView({
           </div>
         )}
 
+        {closed && (
+          <p ref={closedRef} tabIndex={-1} data-testid="checkout-closed" style={{ ...bodyTextSt, marginTop: 'var(--sp-4)', outline: 'none' }}>
+            {CHECKOUT_CLOSED}
+          </p>
+        )}
+
         <div style={{ marginTop: 'var(--sp-4)', display: 'flex', alignItems: 'center', gap: 'var(--sp-4)' }}>
-          <button
-            type="button"
-            onClick={handleBecomeSupporter}
-            disabled={checkoutLoading || unverified}
-            aria-describedby={unverified ? 'supporter-verify-note' : undefined}
-            style={unverified ? { ...primaryButtonSt, ...disabledSt } : primaryButtonSt}
-          >
-            {checkoutLoading ? 'Redirecting…' : 'Become a Supporter'}
-          </button>
+          {!closed && (
+            <button
+              type="button"
+              onClick={handleBecomeSupporter}
+              disabled={checkoutLoading || unverified}
+              aria-describedby={unverified ? 'supporter-verify-note' : undefined}
+              style={unverified ? { ...primaryButtonSt, ...disabledSt } : primaryButtonSt}
+            >
+              {checkoutLoading ? 'Redirecting…' : 'Become a Supporter'}
+            </button>
+          )}
           <button type="button" onClick={() => setWhyOpen((v) => !v)} style={linkButtonSt}>
             Why support Vernal?
           </button>
         </div>
 
-        {revealed && (
+        {!closed && revealed && (
           // Stays mounted so the text change is announced, including on a repeat refusal.
           <p
             id="billing-country-refusal"
@@ -362,7 +386,7 @@ function FreeView({
           </p>
         )}
 
-        {unverified && (
+        {!closed && unverified && (
           <div style={{ marginTop: 'var(--sp-3)' }}>
             <p id="supporter-verify-note" style={bodyTextSt}>
               Verify your email address to buy Supporter.
@@ -387,7 +411,7 @@ function FreeView({
           </div>
         )}
 
-        {checkoutError && <p style={errorTextSt}>{checkoutError}</p>}
+        {!closed && checkoutError && <p style={errorTextSt}>{checkoutError}</p>}
 
         {whyOpen && (
           <div
@@ -695,6 +719,7 @@ function BillingSubscription() {
           <BetaView />
         ) : (
           <FreeView
+            checkoutOpen={data.checkoutOpen}
             emailVerified={data.emailVerified}
             onVerified={reload}
             onAlreadySupporter={(message) => {

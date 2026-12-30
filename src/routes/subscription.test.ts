@@ -4,6 +4,7 @@ import bcrypt from 'bcrypt';
 import { Pool } from 'pg';
 import app from '../index';
 import { getStripe } from '../lib/stripe';
+import { getServerConfig, setServerConfigForTests } from '../lib/serverConfig';
 
 const appStripe = getStripe();
 
@@ -39,6 +40,10 @@ async function loginAgent(email: string, password = 'Password123!') {
   await agent.post('/api/auth/login').send({ email, password });
   return agent;
 }
+
+// Tests below swap the config; put the suite's config back after each.
+const originalConfig = getServerConfig();
+afterEach(() => setServerConfigForTests(originalConfig));
 
 beforeAll(resetDb);
 afterAll(() => pool.end());
@@ -349,5 +354,119 @@ describe('POST /api/subscription/checkout — guards', () => {
       }
       expect((await agent.post('/api/subscription/checkout').send({ interval: 'bogus' })).status).toBe(429);
     });
+  });
+});
+
+describe('GET /api/subscription — checkoutOpen', () => {
+  it('reports checkoutOpen both ways, and false when billing is off', async () => {
+    await createUser('sub-open@example.com');
+    const agent = await loginAgent('sub-open@example.com');
+
+    setServerConfigForTests({ ...originalConfig, billing: 'stripe', checkout: 'open' });
+    expect((await agent.get('/api/subscription')).body.checkoutOpen).toBe(true);
+
+    setServerConfigForTests({ ...originalConfig, billing: 'stripe', checkout: 'closed' });
+    expect((await agent.get('/api/subscription')).body.checkoutOpen).toBe(false);
+
+    setServerConfigForTests({ ...originalConfig, billing: 'off', checkout: 'open' });
+    expect((await agent.get('/api/subscription')).body.checkoutOpen).toBe(false);
+  });
+});
+
+describe('POST /api/subscription/checkout — closed', () => {
+  const customersCreate = vi.spyOn(appStripe.customers, 'create');
+  const sessionsCreate = vi.spyOn(appStripe.checkout.sessions, 'create');
+  const listSubs = vi.spyOn(appStripe.subscriptions, 'list');
+  const portalCreate = vi.spyOn(appStripe.billingPortal.sessions, 'create');
+  const CLOSED = { error: "Supporter plans aren't on sale yet.", code: 'checkout_closed' };
+
+  beforeEach(() => {
+    for (const m of [customersCreate, sessionsCreate, listSubs, portalCreate]) m.mockReset();
+    sessionsCreate.mockResolvedValue({ url: 'https://checkout.test/session' } as never);
+    portalCreate.mockResolvedValue({ url: 'https://portal.test/session' } as never);
+    setServerConfigForTests({ ...originalConfig, checkout: 'closed' });
+  });
+
+  it.each(['monthly', 'annual', 'lifetime'])('refuses %s with 403 and does no work', async (interval) => {
+    await pool.query('TRUNCATE checkout_country_checks');
+    const email = `co-closed-${interval}@example.com`;
+    const id = await createUser(email);
+    const agent = await loginAgent(email);
+    // GB would be recorded as a country check if the request got past the switch.
+    for (const billingCountry of ['US', 'GB']) {
+      const res = await agent.post('/api/subscription/checkout').send({ interval, billingCountry });
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual(CLOSED);
+    }
+    expect(customersCreate).not.toHaveBeenCalled();
+    expect(sessionsCreate).not.toHaveBeenCalled();
+    const { rows: checks } = await pool.query('SELECT 1 FROM checkout_country_checks');
+    expect(checks).toHaveLength(0);
+    const { rows } = await pool.query('SELECT stripe_customer_id FROM accounts WHERE id = $1', [id]);
+    expect(rows[0].stripe_customer_id).toBeNull();
+  });
+
+  it('refuses a monthly supporter asking for lifetime too', async () => {
+    const id = await createUser('co-closed-upgrade@example.com', { stripeCustomerId: 'cus_closed_upgrade' });
+    await pool.query(
+      `UPDATE accounts SET subscription_tier = 'supporter', subscription_interval = 'monthly' WHERE id = $1`,
+      [id],
+    );
+    const agent = await loginAgent('co-closed-upgrade@example.com');
+    const res = await agent.post('/api/subscription/checkout').send({ interval: 'lifetime', billingCountry: 'US' });
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual(CLOSED);
+    expect(sessionsCreate).not.toHaveBeenCalled();
+  });
+
+  it('still opens the billing portal for an account with a customer', async () => {
+    await createUser('co-closed-portal@example.com', { stripeCustomerId: 'cus_closed_portal' });
+    const agent = await loginAgent('co-closed-portal@example.com');
+    const res = await agent.post('/api/subscription/portal').send({});
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ url: 'https://portal.test/session' });
+    expect(portalCreate.mock.calls[0][0]).toMatchObject({ customer: 'cus_closed_portal' });
+  });
+
+  describe('rate limit', () => {
+    beforeEach(() => {
+      process.env.ENFORCE_RATE_LIMITS = 'true';
+    });
+    afterEach(() => {
+      delete process.env.ENFORCE_RATE_LIMITS;
+    });
+
+    it('answers 11 refused requests with 403, never 429', async () => {
+      await createUser('co-closed-limit@example.com');
+      const agent = await loginAgent('co-closed-limit@example.com');
+      for (let i = 0; i < 11; i++) {
+        const res = await agent.post('/api/subscription/checkout').send({ interval: 'monthly', billingCountry: 'US' });
+        expect(res.status).toBe(403);
+      }
+    });
+  });
+});
+
+describe('POST /api/subscription/checkout — promo codes', () => {
+  const sessionsCreate = vi.spyOn(appStripe.checkout.sessions, 'create');
+  const listSubs = vi.spyOn(appStripe.subscriptions, 'list');
+
+  beforeEach(() => {
+    sessionsCreate.mockReset();
+    listSubs.mockReset();
+    listSubs.mockResolvedValue({ data: [] } as never);
+    sessionsCreate.mockResolvedValue({ url: 'https://checkout.test/session' } as never);
+  });
+
+  it('sets allow_promotion_codes false by default and true when promoCodes is true', async () => {
+    await createUser('co-promo@example.com', { stripeCustomerId: 'cus_promo' });
+    const agent = await loginAgent('co-promo@example.com');
+
+    await agent.post('/api/subscription/checkout').send({ interval: 'monthly', billingCountry: 'US' });
+    expect(sessionsCreate.mock.calls[0][0]).toMatchObject({ allow_promotion_codes: false });
+
+    setServerConfigForTests({ ...originalConfig, promoCodes: true });
+    await agent.post('/api/subscription/checkout').send({ interval: 'monthly', billingCountry: 'US' });
+    expect(sessionsCreate.mock.calls[1][0]).toMatchObject({ allow_promotion_codes: true });
   });
 });

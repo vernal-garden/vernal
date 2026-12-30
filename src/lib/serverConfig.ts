@@ -26,6 +26,11 @@ export interface ServerConfig {
   operatorName: string | null;
   operatorTermsUrl: string | null;
   operatorPrivacyUrl: string | null;
+  // Whether new Supporter purchases are on sale (CHECKOUT). Existing plans and
+  // billing management work either way.
+  checkout: 'open' | 'closed';
+  // Whether Stripe Checkout takes promo codes (CHECKOUT_PROMO_CODES). Off unless set to on.
+  promoCodes: boolean;
   // Nightly sowing reminders (SOWING_REMINDERS_ENABLED). Off unless set to true.
   sowingReminders: boolean;
   // From this instant the private beta page stops taking applications.
@@ -176,6 +181,10 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
   const mail = choice(env, 'MAIL_MODE', ['smtp', 'off'] as const, 'smtp');
   const media = choice(env, 'MEDIA_STORAGE', ['s3', 'local'] as const, 's3');
   const operator = choice(env, 'OPERATOR', ['official', 'independent'] as const, 'independent');
+  // Unset is closed on vernal.garden, so it can never open by accident, and open on your own
+  // server, so a copy that already sells plans doesn't close on update.
+  const checkout = choice(env, 'CHECKOUT', ['open', 'closed'] as const, operator === 'official' ? 'closed' : 'open');
+  const promoCodes = choice(env, 'CHECKOUT_PROMO_CODES', ['on', 'off'] as const, 'off') === 'on';
   const sowingReminders = choice(env, 'SOWING_REMINDERS_ENABLED', ['true', 'false'] as const, 'false') === 'true';
 
   if (billing === 'stripe' && !read(env, 'STRIPE_SECRET_KEY')) {
@@ -289,6 +298,8 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     operatorName,
     operatorTermsUrl,
     operatorPrivacyUrl,
+    checkout,
+    promoCodes,
     sowingReminders,
     betaApplicationsCloseAt: closeAt,
     betaEndsAt: endsAt,
